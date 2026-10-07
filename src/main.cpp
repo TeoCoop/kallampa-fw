@@ -25,6 +25,7 @@ static const int RESET_PIN = 0;  // Botón BOOT
 static const int DHT_PIN = 4;           // DATA del DHT22
 static const int SHT_SDA_PIN = 21;     // SDA del SHT30 (I2C)
 static const int SHT_SCL_PIN = 22;     // SCL del SHT30 (I2C)
+static const uint32_t SHT_I2C_HZ = 20000;  // I2C lento: aguanta mejor cables largos y pull-up débiles
 static const int SENSOR_POWER_PIN = 5;   // VCC del sensor (DHT22 o SHT30): se alimenta desde un pin para poder reiniciarlo
 static const int HUMIDIFIER_PIN = 26;  // CH1 del relé de estado sólido del humidificador
 static const int EXTRACTOR_PIN = 27;  // CH1 del relé de estado sólido del extractor
@@ -490,6 +491,7 @@ const char *sensorKey() {
 void shtBegin() {
   Wire.begin(SHT_SDA_PIN, SHT_SCL_PIN);
   shtFound = sht.begin(0x44) || sht.begin(0x45);
+  Wire.setClock(SHT_I2C_HZ);  // Después de begin(), que puede volver a configurar el bus
   if (!shtFound) logMsg("SHT30: no responde en el I2C (revisar SDA en GPIO%d y SCL en GPIO%d)", SHT_SDA_PIN, SHT_SCL_PIN);
 }
 
@@ -538,7 +540,8 @@ void updateSensorPower() {
 void readSensor() {
   float t = NAN, h = NAN;
   if (sensorType == SENSOR_SHT30) {
-    if (shtFound) sht.readBoth(&t, &h);  // Si falla (CRC o sin respuesta) deja NaN
+    // Si falla (CRC o sin respuesta) deja NaN; un segundo intento salva los errores sueltos del bus
+    if (shtFound && !sht.readBoth(&t, &h)) sht.readBoth(&t, &h);
   } else {
     t = dht.readTemperature();
     h = dht.readHumidity();

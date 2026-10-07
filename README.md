@@ -11,7 +11,7 @@ Controlador de fructificación para cultivo de hongos basado en ESP32 DevKit (Pl
 | DHT22 | GND (−) | GND | |
 | SHT30 | VIN / VCC | GPIO5 | Igual que el DHT22: desde un pin para poder reiniciarlo (consume ~1,5 mA). **3,3V, no 5V:** los pull-up del módulo quedan a la tensión de VIN y el ESP32 no aguanta 5V en SDA/SCL. |
 | SHT30 | GND | GND | |
-| SHT30 | SDA | GPIO21 | I2C. El módulo ya trae los pull-up. |
+| SHT30 | SDA | GPIO21 | I2C. Las sondas con cable (4 cables, sin plaquita) **no traen pull-up**: poner una resistencia de 4,7kΩ entre SDA y VIN y otra entre SCL y VIN. Sin eso lee a ratos (`Error leyendo el SHT30 (t=nan h=nan)`). |
 | SHT30 | SCL | GPIO22 | |
 | SHT30 | ADDR / ADR (si tiene) | Sin conectar | Libre o a GND → dirección 0x44; a VCC → 0x45. El firmware prueba las dos. ALERT / ALR también queda sin conectar. |
 | Relé humidificador | DC+ | VIN / 5V | Relé de estado sólido, mismo modelo que el del extractor (G3MB-202P, 220V / 2A). **Va a 5V.** |
