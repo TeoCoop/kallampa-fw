@@ -26,12 +26,12 @@ static const int DHT_PIN = 4;           // DATA del DHT22
 static const int SHT_SDA_PIN = 21;     // SDA del SHT30 (I2C)
 static const int SHT_SCL_PIN = 22;     // SCL del SHT30 (I2C)
 static const int SENSOR_POWER_PIN = 5;   // VCC del sensor (DHT22 o SHT30): se alimenta desde un pin para poder reiniciarlo
-static const int HUMIDIFIER_PIN = 26;  // IN del módulo relé del humidificador
+static const int HUMIDIFIER_PIN = 26;  // CH1 del relé de estado sólido del humidificador
 static const int EXTRACTOR_PIN = 27;  // CH1 del relé de estado sólido del extractor
 static const int HEATER_PIN = 25;     // IN del módulo relé de la calefacción
 static const int FLOAT_PIN = 13;      // Flotante del tanque a GND
 // Con qué nivel prende cada salida (true = HIGH prende, false = LOW prende)
-static const bool HUMIDIFIER_ACTIVE_HIGH = false;  // Relé común, se activa con señal baja
+static const bool HUMIDIFIER_ACTIVE_HIGH = true;   // Relé de estado sólido (mismo modelo que el del extractor): prende con HIGH
 static const bool EXTRACTOR_ACTIVE_HIGH = true;    // Relé de estado sólido: aunque dice "low level trigger", prende con HIGH
 static const bool HEATER_ACTIVE_HIGH = false;      // Relé común, se activa con señal baja
 static const int FLOAT_EMPTY_LEVEL = LOW;     // Este flotante cierra el circuito cuando el tanque está vacío
