@@ -489,10 +489,30 @@ const char *sensorKey() {
 
 // El SHT30 viene en 0x44 (ADDR libre o a GND) o en 0x45 (ADDR a VCC)
 void shtBegin() {
-  Wire.begin(SHT_SDA_PIN, SHT_SCL_PIN);
+  // Antes de arrancar el I2C: con pull-down interno, una línea que igual lee alta tiene pull-up externo
+  pinMode(SHT_SDA_PIN, INPUT_PULLDOWN);
+  pinMode(SHT_SCL_PIN, INPUT_PULLDOWN);
+  delayMicroseconds(200);
+  bool sdaPulled = digitalRead(SHT_SDA_PIN) == HIGH;
+  bool sclPulled = digitalRead(SHT_SCL_PIN) == HIGH;
+
+  Wire.begin(SHT_SDA_PIN, SHT_SCL_PIN, SHT_I2C_HZ);  // Lento desde la detección, no solo para las lecturas
   shtFound = sht.begin(0x44) || sht.begin(0x45);
   Wire.setClock(SHT_I2C_HZ);  // Después de begin(), que puede volver a configurar el bus
-  if (!shtFound) logMsg("SHT30: no responde en el I2C (revisar SDA en GPIO%d y SCL en GPIO%d)", SHT_SDA_PIN, SHT_SCL_PIN);
+  if (shtFound) return;
+
+  logMsg("SHT30: no responde en el I2C (revisar SDA en GPIO%d y SCL en GPIO%d)", SHT_SDA_PIN, SHT_SCL_PIN);
+  if (!sdaPulled || !sclPulled)
+    logMsg("SHT30: sin pull-up en%s%s (falta la resistencia de 4,7k a VIN, o el sensor no tiene alimentación en GPIO%d)",
+           sdaPulled ? "" : " SDA", sclPulled ? "" : " SCL", SENSOR_POWER_PIN);
+  // Si contesta otra dirección, el cableado anda y el problema es el chip o la dirección
+  char found[64] = "";
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0 && strlen(found) < sizeof(found) - 6)
+      snprintf(found + strlen(found), sizeof(found) - strlen(found), " 0x%02X", addr);
+  }
+  logMsg("SHT30: dispositivos en el I2C:%s", found[0] ? found : " ninguno");
 }
 
 // Se cortan también las líneas de datos: si no, el sensor sigue alimentado a medias por el pull-up
