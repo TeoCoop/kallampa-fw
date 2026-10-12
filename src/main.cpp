@@ -600,7 +600,9 @@ void readSensor() {
 
   // Una falla suelta no apaga nada: los controles siguen con la última lectura válida hasta 2 min
   lastReadOk = hasValidRead && millis() - lastValidAt < SENSOR_GRACE_MS;
-  if (!lastReadOk && sensorFailingSince && !sensorGraceExpired) {
+  // Sin ninguna lectura desde el arranque lastReadOk ya es false: se avisa recién a los 2 min de fallas
+  if (!lastReadOk && sensorFailingSince && !sensorGraceExpired &&
+      (hasValidRead || millis() - sensorFailingSince >= SENSOR_GRACE_MS)) {
     sensorGraceExpired = true;
     logMsg("%s sin lecturas por %lu min: se apagan humidificador y calefacción", sensorName(), SENSOR_GRACE_MS / 60000);
   }
