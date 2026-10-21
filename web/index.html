@@ -448,6 +448,10 @@
   #device-form > .field { flex: 1 1 160px; }
   #ext-times > .option,
   #ext-times > .help { flex-basis: 100%; }
+  #hum-form { flex-wrap: wrap; }
+  #hum-form > .field { flex: 1 1 160px; }
+  #hum-form > .option,
+  #hum-form > .help { flex-basis: 100%; }
 
   .switch {
     display: inline-flex;
@@ -922,6 +926,7 @@
           </div>
         </div>
         <p class="status-line" id="hum-mode">—</p>
+        <p class="help" id="hum-model"></p>
         <details class="adjust">
           <summary>Ajustar</summary>
           <div class="adjust-body">
@@ -935,8 +940,27 @@
                 <label for="hum-max">Máximo %</label>
                 <input id="hum-max" type="number" min="0" max="100" step="1" inputmode="numeric" required>
               </div>
+              <label class="option">
+                <span>Control inteligente</span>
+                <span class="switch">
+                  <input type="checkbox" id="hum-smart" aria-label="Control inteligente de humedad">
+                  <span class="track"></span>
+                </span>
+              </label>
+              <p class="help">Aprende cuánto sube la humedad con el humidificador y cuánto se pierde, y apunta al medio del rango prendiéndolo de a pulsos cortos cada minuto. Mientras aprende (unos 10 minutos) usa el mínimo y el máximo, que siguen siendo límites.</p>
+              <label class="option">
+                <span>Tener en cuenta el extractor</span>
+                <span class="switch">
+                  <input type="checkbox" id="hum-smart-ext" aria-label="Tener en cuenta el extractor">
+                  <span class="track"></span>
+                </span>
+              </label>
+              <p class="help">Aprende cuánta humedad saca el extractor y prende más cuando le toca prender. Si no, lo cuenta como parte de la pérdida promedio.</p>
               <button type="submit" id="hum-save">Guardar</button>
             </form>
+            <div class="form-actions">
+              <button type="button" class="secondary" id="hum-relearn">Volver a aprender</button>
+            </div>
           </div>
         </details>
         <p class="message" id="hum-message" role="status"></p>
@@ -1404,7 +1428,7 @@
   for (const id of Object.values(floatInputs)) $(id).addEventListener("change", saveFloat);
 
   // Controles por rango (humedad y calefacción): interruptor + mínimo/máximo con histéresis en el ESP32
-  function rangeControl({ prefix, url, minParam, maxParam, lo, hi, invalidText, extra = {}, onSaved }) {
+  function rangeControl({ prefix, url, minParam, maxParam, lo, hi, invalidText, extra = {}, checks = {}, onSaved }) {
     const ctl = { enabled: false };
     const minEl = $(prefix + "-min");
     const maxEl = $(prefix + "-max");
@@ -1423,6 +1447,7 @@
         minEl.value = cfg[minParam];
         maxEl.value = cfg[maxParam];
         for (const [param, spec] of Object.entries(extra)) $(spec.id).value = cfg[param];
+        for (const [param, id] of Object.entries(checks)) $(id).checked = cfg[param];
       } catch {
         showMessage("No se pudo cargar la configuración.", "error", msg);
       }
@@ -1450,6 +1475,7 @@
         }
         extraValues[param] = value;
       }
+      for (const [param, id] of Object.entries(checks)) extraValues[param] = $(id).checked ? 1 : 0;
 
       $(prefix + "-save").disabled = true;
       try {
@@ -1491,6 +1517,7 @@
   const humidity = rangeControl({
     prefix: "hum", url: "/config", minParam: "humMin", maxParam: "humMax", lo: 0, hi: 100,
     invalidText: "El mínimo debe ser menor que el máximo (0 a 100).",
+    checks: { smart: "hum-smart", smartExt: "hum-smart-ext" },
     onSaved: () => loadChart(),
   });
 
@@ -1664,6 +1691,7 @@
   // Estado de los controles en lenguaje simple, en «Ahora» y en cada tarjeta
   const dec = (n, d) => Number(n).toLocaleString("es-AR", { minimumFractionDigits: d, maximumFractionDigits: d });
   let heatStatusMode = null;
+  let humStatusMode = null;
 
   function renderControls(data) {
     const cfg = heating.cfg;
@@ -1700,15 +1728,54 @@
     if (regulating) $("heat-meter-fill").style.width = Math.min(Math.max(data.heatPower, 0), 100) + "%";
 
     // Humedad
+    if (data.humMode && data.humMode !== humStatusMode) {
+      if (humStatusMode !== null) humidity.load();
+      humStatusMode = data.humMode;
+    }
+    const hcfg = humidity.cfg;
     const humNoWater = data.water === "empty" && tank.cutHum;
     const humState = humNoWater ? "apagado por falta de agua" : data.humidifier ? "prendido" : "apagado";
+    const humRegulating = humidity.enabled && data.ok && !humNoWater && data.humMode === "model" && data.humPower != null;
+    const humLearning = humidity.enabled && data.ok && data.humMode === "learning";
+    const humTarget = humidity.min != null ? (humidity.min + humidity.max) / 2 + " %" : "—";
+    const humLearnText = hcfg ? " (" + Math.min(data.humLearnWindows ?? 0, hcfg.learnMinWindows) + " de " + hcfg.learnMinWindows + " min)" : "";
+    $("hum-relearn").hidden = !hcfg?.smart;
     $("hum-mode").textContent = !humidity.enabled ? "Desactivado: el humidificador queda apagado."
       : !data.ok ? "Sin lecturas del sensor: humidificador apagado."
       : humNoWater ? "Sin agua en el tanque: humidificador apagado hasta que se llene."
+      : humRegulating ? "Regulando a " + humTarget + " · prende " + data.humPower + " % de cada minuto · " + humState
+      : humLearning ? "Aprendiendo cómo responde la carpa" + humLearnText + " · " + humState
       : "Humidificador " + humState + " · mantiene entre " + humidity.min + " y " + humidity.max + " %";
-    $("hum-target").textContent = humidity.enabled ? "Rango " + humidity.min + "–" + humidity.max + " %" : "Control desactivado";
-    $("hum-actuator").textContent = humidity.enabled && data.ok ? "Humidificador " + humState : "";
+    const hm = hcfg?.model;
+    $("hum-model").textContent = !humidity.enabled || !hcfg?.smart ? ""
+      : hm ? "Aprendió: sube " + dec(hm.riseRate, 1) + " %/min prendido · pierde " + dec(hm.lossRate, 1) + " %/min"
+          + (hm.extRate != null ? " · el extractor saca " + dec(hm.extRate, 1) + " %/min" : "")
+          + " · necesita ~" + hm.basePower + " % para compensar."
+      : "Mientras aprende, prende en el mínimo y apaga en el máximo.";
+    $("hum-target").textContent = !humidity.enabled ? "Control desactivado"
+      : humRegulating ? "Objetivo " + humTarget + " (" + humidity.min + "–" + humidity.max + ")"
+      : "Rango " + humidity.min + "–" + humidity.max + " %";
+    $("hum-actuator").textContent = !humidity.enabled || !data.ok ? ""
+      : humRegulating && !humNoWater ? "Humidificador al " + data.humPower + " %"
+      : "Humidificador " + humState + (humLearning ? " · aprendiendo" : "");
   }
+
+  $("hum-relearn").addEventListener("click", async () => {
+    $("hum-relearn").disabled = true;
+    try {
+      const res = await fetch("/hum-learn", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error.");
+      humidity.cfg = data;
+      humStatusMode = data.mode;
+      showMessage("Vuelve a aprender desde cero.", "ok", "hum-message");
+      update();
+    } catch (err) {
+      showMessage(errorText(err), "error", "hum-message");
+    } finally {
+      $("hum-relearn").disabled = false;
+    }
+  });
 
   $("heat-relearn").addEventListener("click", async () => {
     $("heat-relearn").disabled = true;

@@ -47,6 +47,18 @@ Desde la página se configuran el mínimo y el máximo de humedad y un interrupt
 - Al guardar una configuración nueva se reevalúa desde cero: queda encendido solo si la humedad está por debajo del nuevo mínimo.
 - Si el sensor deja de leer, se sigue usando la última lectura válida hasta **2 minutos** (el panel muestra `REINTENTANDO`); si en ese tiempo no vuelve, el humidificador se apaga por seguridad (`ERROR SENSOR`).
 
+### Control inteligente (opcional)
+
+En **Ajustar** está el interruptor **Control inteligente** (desactivado por defecto). Con él activo, el humidificador apunta al **medio** del rango prendiéndolo de a pulsos cortos en vez de tandas largas hasta el máximo:
+
+1. **Aprendiendo** (unos 10 minutos, o con el botón **Volver a aprender**): funciona igual que arriba (mínimo y máximo) y, minuto a minuto, ajusta un modelo con mínimos cuadrados recursivos: cuánto sube la humedad por minuto de humidificador (contando el retardo hasta que la niebla llega al sensor) y cuánto se pierde por minuto. Pasa a regular cuando vio varios minutos prendido y apagado y el modelo tiene sentido.
+2. **Regulando**: cada minuto calcula qué parte prender (por ejemplo 15 s de cada 60) para compensar lo que se pierde y acercarse al objetivo en unos 3 minutos. Pulsos de menos de 4 s no se hacen. El modelo se sigue ajustando siempre, así que se adapta solo si cambian la carpa, el clima o el humidificador. El panel muestra el % de cada minuto y lo aprendido.
+
+- El mínimo y el máximo siguen siendo límites: por debajo del mínimo prende siempre y desde el máximo apaga siempre.
+- Si lo aprendido deja de cerrar (el humidificador "no sube nada"), vuelve a aprender.
+- Lo aprendido se guarda en el ESP32 cada 6 horas y sobrevive reinicios.
+- **Tener en cuenta el extractor** (opcional, desactivado por defecto): también aprende cuánta humedad saca el extractor y, como conoce su ciclo, prende más justo cuando le toca prender. Sin esta opción, el efecto del extractor queda dentro de la pérdida promedio. El ciclo del extractor no cambia: se sigue configurando aparte.
+
 ## Calefacción
 
 Se configuran la temperatura mínima y máxima (de 0 a 50 °C, en pasos de 0,5) y el interruptor **Control activo** (por defecto desactivado, 20 °C y 24 °C). El control apunta al **medio** entre la mínima y la máxima y se adapta solo a cada carpa y calefactor:

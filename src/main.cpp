@@ -60,6 +60,15 @@ static const uint8_t HEAT_LEARN_CYCLES = 2;          // Ciclos prendido/apagado 
 static const unsigned long HEAT_MIN_PULSE_MS = 10000;  // Pulso mínimo del relé (prendido o apagado)
 static const uint8_t HEAT_LIMIT_HITS_RELEARN = 3;    // Salidas del rango que hacen volver a aprender...
 static const unsigned long HEAT_LIMIT_HITS_WINDOW_MS = 3UL * 3600 * 1000;  // ...si pasan dentro de 3 h
+static const unsigned long HUM_WINDOW_MS = 60000;     // Humedad inteligente: decide cuánto prender en cada minuto
+static const unsigned long HUM_MIN_PULSE_MS = 4000;   // Pulso mínimo del humidificador (prendido o apagado)
+static const float HUM_FORGET = 0.99f;                // Cuánto pesa lo viejo en cada ventana (~100 min de memoria)
+static const float HUM_P_MAX = 1000;                  // Tope de incertidumbre: sin datos nuevos no se desaprende
+static const float HUM_HORIZON = 3;                   // Ventanas en las que busca llegar al objetivo
+static const float HUM_MIN_GAIN = 0.2f;               // % por ventana al 100 % por debajo del cual no se confía
+static const uint8_t HUM_LEARN_WINDOWS = 3;           // Ventanas prendido y apagado que tiene que ver antes de regular
+static const uint8_t HUM_LEARN_MIN_WINDOWS = 10;      // Ventanas aprendidas antes de regular
+static const unsigned long HUM_SAVE_INTERVAL_MS = 6UL * 3600 * 1000;  // Cada cuánto guarda lo aprendido (cuida la flash)
 
 WebServer server(80);
 DHT dht(DHT_PIN, DHT22);
@@ -102,6 +111,28 @@ int humMax = 95;
 bool humidifierOn = false;
 unsigned long humidifierOnSince = 0;
 unsigned long humidifierOnMs = 0;  // Tiempo encendido acumulado desde la última muestra del historial
+
+// Humedad inteligente (opcional): aprende en línea, por mínimos cuadrados recursivos, cuánto sube la
+// humedad por ventana con el humidificador, cuánto se pierde y (si se elige) cuánto saca el extractor.
+// Con eso decide qué parte de cada ventana va prendido. El mínimo y el máximo siguen siendo límites.
+bool humSmart = false;
+bool humSmartExt = false;  // Tener en cuenta el extractor en lo que aprende
+enum HumParam { HP_ON_NOW, HP_ON_PREV, HP_LOSS, HP_EXT, HP_N };
+float humTheta[HP_N];      // % por ventana: humidificador (esta y la anterior), pérdida y extractor
+float humP[HP_N][HP_N];    // Incertidumbre de lo aprendido
+bool humModelReady = false;
+uint8_t humModelWins = 0, humOnWins = 0, humOffWins = 0;  // Ventanas aprendidas, prendido y apagado
+unsigned long humLastSaveAt = 0;
+float humPower = 0;        // % de la ventana actual que va prendido
+unsigned long humWinOnTarget = 0;
+// Ventana en curso
+unsigned long humWinStart = 0;
+unsigned long humWinOnMs = 0, humWinOnSince = 0;
+float humWinSum = 0;
+uint16_t humWinReads = 0, humWinExtReads = 0;
+// Ventana anterior
+bool humPrevValid = false;
+float humPrevMean = 0, humPrevU = 0;
 
 bool heatEnabled = false;
 float tempMin = 20.0;
@@ -243,8 +274,12 @@ void setRelay(int pin, bool activeHigh, bool on) {
 void setHumidifier(bool on) {
   if (on == humidifierOn) return;
   humidifierOn = on;
-  if (on) humidifierOnSince = millis();
-  else humidifierOnMs += millis() - humidifierOnSince;
+  if (on) {
+    humidifierOnSince = humWinOnSince = millis();
+  } else {
+    humidifierOnMs += millis() - humidifierOnSince;
+    humWinOnMs += millis() - humWinOnSince;
+  }
   setRelay(HUMIDIFIER_PIN, HUMIDIFIER_ACTIVE_HIGH, on);
   logMsg(on ? "Humidificador ENCENDIDO" : "Humidificador APAGADO");
 }
@@ -262,14 +297,141 @@ bool extBlockedByHum() {
   return extHumEnabled && (!lastReadOk || lastHumidity < extHumMin);
 }
 
-// Histéresis: enciende por debajo del mínimo, apaga al llegar al máximo
+float humGain() {
+  return humTheta[HP_ON_NOW] + humTheta[HP_ON_PREV];
+}
+
+bool humRegulating() {
+  return humSmart && humModelReady;
+}
+
+const char *humModeName() {
+  return !humSmart ? "\"hyst\"" : humModelReady ? "\"model\"" : "\"learning\"";
+}
+
+void resetHumModel() {
+  for (int i = 0; i < HP_N; i++) {
+    humTheta[i] = 0;
+    for (int j = 0; j < HP_N; j++) humP[i][j] = i == j ? 100 : 0;
+  }
+  humModelReady = false;
+  humModelWins = humOnWins = humOffWins = 0;
+}
+
+void saveHumModel() {
+  prefs.putBytes("humModel", humTheta, sizeof(humTheta));
+  humLastSaveAt = millis();
+}
+
+// Fracción de los próximos ms que el extractor va a estar prendido según su ciclo
+float extractorOnAhead(unsigned long span) {
+  if (!extEnabled || extCutByWater() || (!extractorOn && extBlockedByHum())) return 0;
+  bool on = extractorOn;
+  unsigned long elapsed = millis() - phaseStartedAt;
+  unsigned long phase = extractorPhaseMs();
+  unsigned long left = elapsed >= phase ? 0 : phase - elapsed;
+  unsigned long t = 0, onMs = 0;
+  while (t < span) {
+    unsigned long d = min(left, span - t);
+    if (on) onMs += d;
+    t += d;
+    on = !on;
+    left = (on ? extOnSec : extOffSec) * 1000UL;
+  }
+  return (float)onMs / span;
+}
+
+// Mínimos cuadrados recursivos con olvido: cambio de humedad = humTheta · phi
+void learnHumWindow(float dh, float u, float uPrev, float e) {
+  int n = humSmartExt ? HP_N : HP_EXT;  // Sin extractor, ese parámetro queda quieto
+  float phi[HP_N] = {u, uPrev, 1, e};
+  float pphi[HP_N];
+  float trace = 0, err = dh;
+  for (int i = 0; i < n; i++) {
+    pphi[i] = 0;
+    for (int j = 0; j < n; j++) pphi[i] += humP[i][j] * phi[j];
+    trace += humP[i][i];
+    err -= humTheta[i] * phi[i];
+  }
+  float lam = trace < HUM_P_MAX ? HUM_FORGET : 1;
+  float denom = lam;
+  for (int i = 0; i < n; i++) denom += phi[i] * pphi[i];
+  for (int i = 0; i < n; i++) {
+    humTheta[i] += pphi[i] / denom * err;
+    for (int j = 0; j < n; j++) humP[i][j] = (humP[i][j] - pphi[i] * pphi[j] / denom) / lam;
+  }
+
+  if (humModelWins < 255) humModelWins++;
+  if (u >= 0.5f && humOnWins < 255) humOnWins++;
+  if (u <= 0.05f && humOffWins < 255) humOffWins++;
+  float gain = humGain();
+  if (!humModelReady && humModelWins >= HUM_LEARN_MIN_WINDOWS && humOnWins >= HUM_LEARN_WINDOWS &&
+      humOffWins >= HUM_LEARN_WINDOWS && gain >= HUM_MIN_GAIN) {
+    humModelReady = true;
+    saveHumModel();
+    logMsg("Humedad: aprendió (sube %.2f %%/min, pierde %.2f %%/min), regula de a pulsos", gain, -humTheta[HP_LOSS]);
+  } else if (humModelReady && gain < HUM_MIN_GAIN) {
+    humModelReady = false;
+    humModelWins = humOnWins = humOffWins = 0;
+    logMsg("Humedad: lo aprendido dejó de cerrar, vuelve a aprender con mínimo y máximo");
+  } else if (humModelReady && millis() - humLastSaveAt >= HUM_SAVE_INTERVAL_MS) {
+    saveHumModel();
+  }
+}
+
+// Con lo aprendido calcula qué parte de la próxima ventana va prendido para acercarse al objetivo
+void decideHumWindow(float mean) {
+  float setpoint = (humMin + humMax) / 2.0f;
+  float drift = humTheta[HP_LOSS];
+  if (humSmartExt) drift += humTheta[HP_EXT] * extractorOnAhead(HUM_WINDOW_MS);
+  float u = ((setpoint - mean) / HUM_HORIZON - drift) / humGain();
+  humPower = constrain(u, 0.0f, 1.0f) * 100;
+  humWinOnTarget = humPower / 100 * HUM_WINDOW_MS;
+  if (humWinOnTarget < HUM_MIN_PULSE_MS) humWinOnTarget = 0;
+  else if (HUM_WINDOW_MS - humWinOnTarget < HUM_MIN_PULSE_MS) humWinOnTarget = HUM_WINDOW_MS;
+}
+
+// Cierra la ventana: aprende de lo que pasó y decide la siguiente
+void closeHumWindow(unsigned long now) {
+  if (humidifierOn) {
+    humWinOnMs += now - humWinOnSince;
+    humWinOnSince = now;
+  }
+  float u = constrain((float)humWinOnMs / (now - humWinStart), 0.0f, 1.0f);
+  bool valid = humWinReads >= HUM_WINDOW_MS / SENSOR_INTERVAL_MS / 2;
+  float mean = valid ? humWinSum / humWinReads : 0;
+  float e = valid ? (float)humWinExtReads / humWinReads : 0;
+  if (humSmart && humEnabled && valid && humPrevValid) learnHumWindow(mean - humPrevMean, u, humPrevU, e);
+  humPrevValid = valid;
+  humPrevMean = mean;
+  humPrevU = u;
+  humWinStart = now;
+  humWinOnMs = 0;
+  humWinSum = 0;
+  humWinReads = humWinExtReads = 0;
+  if (humRegulating() && valid) decideHumWindow(mean);
+  else humWinOnTarget = 0;
+}
+
+void recordHumReading() {
+  humWinSum += lastHumidity;
+  humWinReads++;
+  if (extractorOn) humWinExtReads++;
+}
+
+// Histéresis: enciende por debajo del mínimo, apaga al llegar al máximo.
+// Con la humedad inteligente ya aprendida, dentro del rango prende una parte de cada ventana.
 void updateHumidifier() {
+  unsigned long now = millis();
+  if (now - humWinStart >= HUM_WINDOW_MS) closeHumWindow(now);
   if (!humEnabled || !lastReadOk || humCutByWater()) {
     setHumidifier(false);
   } else if (lastHumidity < humMin) {
     setHumidifier(true);
   } else if (lastHumidity >= humMax) {
     setHumidifier(false);
+  } else if (humRegulating()) {
+    setHumidifier(now - humWinStart < humWinOnTarget);
   }
 }
 
@@ -573,6 +735,7 @@ void readSensor() {
   if (valid) {
     lastTemperature = t;
     lastHumidity = h;
+    recordHumReading();
     tempRing[tempRingPos] = t;
     tempRingPos = (tempRingPos + 1) % TEMP_SMOOTH_N;
     if (tempRingCount < TEMP_SMOOTH_N) tempRingCount++;
@@ -806,6 +969,12 @@ void handleSensors() {
   json += (lastReadOk && sensorFailingSince) ? "true" : "false";
   json += ",\"humidifier\":";
   json += humidifierOn ? "true" : "false";
+  json += ",\"humMode\":";
+  json += humModeName();
+  json += ",\"humPower\":";  // % de cada ventana que va prendido (null si no está regulando)
+  json += humEnabled && lastReadOk && humRegulating() ? String(humPower, 0) : "null";
+  json += ",\"humLearnWindows\":";
+  json += String(humModelWins);
   json += ",\"heater\":";
   json += heaterOn ? "true" : "false";
   json += ",\"heatMode\":";
@@ -837,9 +1006,27 @@ void handleSensors() {
 }
 
 String configJson() {
-  return "{\"enabled\":" + String(humEnabled ? "true" : "false") +
-         ",\"humMin\":" + String(humMin) +
-         ",\"humMax\":" + String(humMax) + "}";
+  float perMin = 60000.0f / HUM_WINDOW_MS;
+  String json = "{\"enabled\":" + String(humEnabled ? "true" : "false") +
+                ",\"humMin\":" + String(humMin) +
+                ",\"humMax\":" + String(humMax) +
+                ",\"smart\":" + String(humSmart ? "true" : "false") +
+                ",\"smartExt\":" + String(humSmartExt ? "true" : "false") +
+                ",\"mode\":" + humModeName() +
+                ",\"learnWindows\":" + String(humModelWins) +
+                ",\"learnMinWindows\":" + String(HUM_LEARN_MIN_WINDOWS) +
+                ",\"windowSec\":" + String(HUM_WINDOW_MS / 1000) +
+                ",\"model\":";
+  if (humModelReady) {
+    float gain = humGain();
+    json += "{\"riseRate\":" + String(gain * perMin, 2) +
+            ",\"lossRate\":" + String(-humTheta[HP_LOSS] * perMin, 2) +
+            ",\"extRate\":" + (humSmartExt ? String(-humTheta[HP_EXT] * perMin, 2) : String("null")) +
+            ",\"basePower\":" + String(constrain(-humTheta[HP_LOSS] / gain, 0.0f, 1.0f) * 100, 0) + "}";
+  } else {
+    json += "null";
+  }
+  return json + "}";
 }
 
 void handleGetConfig() {
@@ -861,13 +1048,37 @@ void handlePostConfig() {
     humEnabled = server.arg("enabled") == "1";
     prefs.putBool("humEn", humEnabled);
   }
+  if (server.hasArg("smart")) {
+    bool smart = server.arg("smart") == "1";
+    if (smart != humSmart) humPrevValid = false;  // La ventana en curso no sirve para aprender
+    humSmart = smart;
+    prefs.putBool("humSmart", humSmart);
+  }
+  if (server.hasArg("smartExt")) {
+    humSmartExt = server.arg("smartExt") == "1";
+    prefs.putBool("humSmartExt", humSmartExt);
+  }
   humMin = newMin;
   humMax = newMax;
   prefs.putInt("humMin", humMin);
   prefs.putInt("humMax", humMax);
-  logMsg("Humedad: activo=%d humMin=%d humMax=%d", humEnabled, humMin, humMax);
-  // Con la config nueva se decide desde cero: solo queda encendido si está por debajo del mínimo
-  setHumidifier(humEnabled && lastReadOk && !humCutByWater() && lastHumidity < humMin);
+  logMsg("Humedad: activo=%d humMin=%d humMax=%d inteligente=%d extractor=%d",
+         humEnabled, humMin, humMax, humSmart, humSmartExt);
+  if (humRegulating()) {
+    updateHumidifier();  // El objetivo nuevo se aplica en la próxima ventana
+  } else {
+    // Con la config nueva se decide desde cero: solo queda encendido si está por debajo del mínimo
+    setHumidifier(humEnabled && lastReadOk && !humCutByWater() && lastHumidity < humMin);
+  }
+  server.send(200, "application/json", configJson());
+}
+
+// Olvida lo aprendido de la humedad y vuelve a medir
+void handleHumLearn() {
+  resetHumModel();
+  prefs.remove("humModel");
+  logMsg("Humedad: vuelve a aprender desde cero");
+  updateHumidifier();
   server.send(200, "application/json", configJson());
 }
 
@@ -1454,6 +1665,16 @@ void setup() {
   humEnabled = prefs.getBool("humEn", humEnabled);
   humMin = prefs.getInt("humMin", humMin);
   humMax = prefs.getInt("humMax", humMax);
+  humSmart = prefs.getBool("humSmart", humSmart);
+  humSmartExt = prefs.getBool("humSmartExt", humSmartExt);
+  resetHumModel();
+  // Lo aprendido sobrevive reinicios: arranca regulando y sigue ajustando desde ahí
+  if (prefs.isKey("humModel") && prefs.getBytesLength("humModel") == sizeof(humTheta)) {
+    prefs.getBytes("humModel", humTheta, sizeof(humTheta));
+    for (int i = 0; i < HP_N; i++) humP[i][i] = 1;
+    humModelReady = humGain() >= HUM_MIN_GAIN;
+    if (humModelReady) logMsg("Humedad: modelo guardado (sube %.2f %%/min, pierde %.2f %%/min)", humGain(), -humTheta[HP_LOSS]);
+  }
   heatEnabled = prefs.getBool("heatEn", heatEnabled);
   tempMin = prefs.getFloat("tempMin", tempMin);
   tempMax = prefs.getFloat("tempMax", tempMax);
@@ -1530,6 +1751,7 @@ void setup() {
   server.on("/history", HTTP_GET, handleHistory);
   server.on("/config", HTTP_GET, handleGetConfig);
   server.on("/config", HTTP_POST, handlePostConfig);
+  server.on("/hum-learn", HTTP_POST, handleHumLearn);
   server.on("/heater", HTTP_GET, handleGetHeater);
   server.on("/heater", HTTP_POST, handlePostHeater);
   server.on("/heater-learn", HTTP_POST, handleHeaterLearn);
