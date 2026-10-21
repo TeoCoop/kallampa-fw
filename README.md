@@ -57,6 +57,7 @@ En **Ajustar** está el interruptor **Control inteligente** (desactivado por def
 - El mínimo y el máximo siguen siendo límites: por debajo del mínimo prende siempre y desde el máximo apaga siempre.
 - Si lo aprendido deja de cerrar (el humidificador "no sube nada"), vuelve a aprender.
 - Lo aprendido se guarda en el ESP32 cada 6 horas y sobrevive reinicios.
+- En el **registro**: mientras aprende deja una línea por minuto (`Hum. aprende 3/10: prendido 45%, +1.2%, sube 5.8 pierde 2.4 %/min`) y, si tarda más, cada 10 minutos dice qué le falta. Regulando no registra cada pulso: cada 30 minutos deja un resumen (`Hum. regula: 38% prom, 27 pulsos/30 min, …`).
 - **Tener en cuenta el extractor** (opcional, desactivado por defecto): también aprende cuánta humedad saca el extractor y, como conoce su ciclo, prende más justo cuando le toca prender. Sin esta opción, el efecto del extractor queda dentro de la pérdida promedio. El ciclo del extractor no cambia: se sigue configurando aparte.
 
 ## Calefacción

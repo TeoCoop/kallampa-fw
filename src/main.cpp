@@ -69,6 +69,7 @@ static const float HUM_MIN_GAIN = 0.2f;               // % por ventana al 100 % 
 static const uint8_t HUM_LEARN_WINDOWS = 3;           // Ventanas prendido y apagado que tiene que ver antes de regular
 static const uint8_t HUM_LEARN_MIN_WINDOWS = 10;      // Ventanas aprendidas antes de regular
 static const unsigned long HUM_SAVE_INTERVAL_MS = 6UL * 3600 * 1000;  // Cada cuánto guarda lo aprendido (cuida la flash)
+static const uint8_t HUM_SUMMARY_WINDOWS = 30;        // Regulando, resumen en el registro cada 30 ventanas (en vez de cada pulso)
 
 WebServer server(80);
 DHT dht(DHT_PIN, DHT22);
@@ -125,6 +126,10 @@ uint8_t humModelWins = 0, humOnWins = 0, humOffWins = 0;  // Ventanas aprendidas
 unsigned long humLastSaveAt = 0;
 float humPower = 0;        // % de la ventana actual que va prendido
 unsigned long humWinOnTarget = 0;
+// Para el resumen periódico mientras regula
+uint8_t humSumWins = 0;
+uint16_t humSumPulses = 0;
+float humSumPower = 0;
 // Ventana en curso
 unsigned long humWinStart = 0;
 unsigned long humWinOnMs = 0, humWinOnSince = 0;
@@ -281,6 +286,11 @@ void setHumidifier(bool on) {
     humWinOnMs += millis() - humWinOnSince;
   }
   setRelay(HUMIDIFIER_PIN, HUMIDIFIER_ACTIVE_HIGH, on);
+  // Regulando prende de a pulsos cada minuto: se cuentan para el resumen en vez de llenar el registro
+  if (humSmart && humModelReady) {
+    if (on) humSumPulses++;
+    return;
+  }
   logMsg(on ? "Humidificador ENCENDIDO" : "Humidificador APAGADO");
 }
 
@@ -365,9 +375,21 @@ void learnHumWindow(float dh, float u, float uPrev, float e) {
   if (u >= 0.5f && humOnWins < 255) humOnWins++;
   if (u <= 0.05f && humOffWins < 255) humOffWins++;
   float gain = humGain();
+  float perMin = 60000.0f / HUM_WINDOW_MS;
+  // Aprendiendo: cada ventana los primeros minutos, después cada 10 diciendo qué falta
+  if (!humModelReady && (humModelWins <= HUM_LEARN_MIN_WINDOWS || humModelWins % 10 == 0)) {
+    const char *missing = humModelWins < HUM_LEARN_MIN_WINDOWS ? ""
+                        : humOnWins < HUM_LEARN_WINDOWS ? ", falta verlo prendido"
+                        : humOffWins < HUM_LEARN_WINDOWS ? ", falta verlo apagado"
+                        : gain < HUM_MIN_GAIN ? ", no ve que suba" : "";
+    logMsg("Hum. aprende %u/%u: prendido %.0f%%, %+.1f%%, sube %.1f pierde %.1f %%/min%s", humModelWins,
+           HUM_LEARN_MIN_WINDOWS, u * 100, dh, gain * perMin, -humTheta[HP_LOSS] * perMin, missing);
+  }
   if (!humModelReady && humModelWins >= HUM_LEARN_MIN_WINDOWS && humOnWins >= HUM_LEARN_WINDOWS &&
       humOffWins >= HUM_LEARN_WINDOWS && gain >= HUM_MIN_GAIN) {
     humModelReady = true;
+    humSumWins = humSumPulses = 0;
+    humSumPower = 0;
     saveHumModel();
     logMsg("Humedad: aprendió (sube %.2f %%/min, pierde %.2f %%/min), regula de a pulsos", gain, -humTheta[HP_LOSS]);
   } else if (humModelReady && gain < HUM_MIN_GAIN) {
@@ -391,6 +413,21 @@ void decideHumWindow(float mean) {
   else if (HUM_WINDOW_MS - humWinOnTarget < HUM_MIN_PULSE_MS) humWinOnTarget = HUM_WINDOW_MS;
 }
 
+// Regulando, cada tanto deja en el registro cómo viene en vez de cada pulso
+void logHumSummary() {
+  humSumWins++;
+  humSumPower += humPower;
+  if (humSumWins < HUM_SUMMARY_WINDOWS) return;
+  float perMin = 60000.0f / HUM_WINDOW_MS;
+  char ext[24] = "";
+  if (humSmartExt) snprintf(ext, sizeof(ext), " ext %.1f", -humTheta[HP_EXT] * perMin);
+  logMsg("Hum. regula: %.0f%% prom, %u pulsos/%u min, sube %.1f pierde %.1f%s %%/min",
+         humSumPower / humSumWins, humSumPulses, humSumWins * HUM_WINDOW_MS / 60000,
+         humGain() * perMin, -humTheta[HP_LOSS] * perMin, ext);
+  humSumWins = humSumPulses = 0;
+  humSumPower = 0;
+}
+
 // Cierra la ventana: aprende de lo que pasó y decide la siguiente
 void closeHumWindow(unsigned long now) {
   if (humidifierOn) {
@@ -411,6 +448,7 @@ void closeHumWindow(unsigned long now) {
   humWinReads = humWinExtReads = 0;
   if (humRegulating() && valid) decideHumWindow(mean);
   else humWinOnTarget = 0;
+  if (humRegulating() && humEnabled) logHumSummary();
 }
 
 void recordHumReading() {
@@ -1051,6 +1089,10 @@ void handlePostConfig() {
   if (server.hasArg("smart")) {
     bool smart = server.arg("smart") == "1";
     if (smart != humSmart) humPrevValid = false;  // La ventana en curso no sirve para aprender
+    if (smart && !humSmart) {
+      logMsg(humModelReady ? "Humedad inteligente: usa lo aprendido y sigue ajustando"
+                           : "Humedad inteligente: empieza a aprender (mín/máx mientras tanto)");
+    }
     humSmart = smart;
     prefs.putBool("humSmart", humSmart);
   }
