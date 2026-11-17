@@ -112,15 +112,22 @@ En **⚙ Configuración → Notificaciones** está todo lo que el equipo manda a
 
 **Canal.** Es el webhook del canal donde llega todo.
 1. En Discord: **Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook**.
-2. Pegarlo y tocar **Probar aviso**: llega "🔔 … prueba de aviso". Después, **Guardar**.
+2. Pegarlo y tocar **Probar aviso**: llega "🔔 Prueba de aviso". Después, **Guardar**.
 3. Para cambiar de canal, pegar otro webhook y guardar. **Quitar** borra el webhook y no se manda nada más. El webhook se guarda en el equipo y el panel nunca lo muestra.
 
 **Nivel de agua bajo.** Necesita el flotante activo. Viene activado.
-- "⚠️ <equipo>: el agua llegó a un nivel por debajo del recomendado", cuando baja el nivel. También al arrancar si ya estaba bajo, por ejemplo después de un corte de luz.
-- "⏰ <equipo>: recordatorio, el agua sigue por debajo del nivel recomendado (hace X h)", mientras siga bajo. La frecuencia se elige: no repetir, o cada 1, 2, 3, 4, 5 (por defecto), 6, 8, 12 o 24 h.
-- "✅ <equipo>: nivel de agua restablecido", cuando vuelve a estar bien.
+- 🟠 **⚠️ Nivel de agua bajo**, cuando baja el nivel. Dice qué se apagó (humidificador o extractor) y avisa que hay que rellenar el tanque. También llega al arrancar si ya estaba bajo, por ejemplo después de un corte de luz.
+- 🟡 **⏰ El agua sigue baja**, con las horas que lleva así, mientras siga bajo. La frecuencia se elige: no repetir, o cada 1, 2, 3, 4, 5 (por defecto), 6, 8, 12 o 24 h.
+- 🟢 **✅ Nivel de agua restablecido**, cuando vuelve a estar bien, con cuánto tiempo estuvo bajo.
 
-**Resumen semanal y resumen diario.** Cada uno se activa por separado. El semanal se manda un día y a una hora fijos, y el diario todos los días a una hora fija. La hora es la de Argentina (UTC−3). Cada resumen trae:
+Los mensajes llegan como tarjetas de color (embeds), con el nombre del equipo como remitente. En el pie van la versión y la hora.
+
+**Resumen semanal y resumen diario.** Cada uno se activa por separado. El semanal se manda un día y a una hora fijos, y el diario todos los días a una hora fija. La hora es la de Argentina (UTC−3). Cada resumen es una tarjeta con el período y los datos en columnas. El color muestra cómo anduvo el período:
+- 🟢 verde: todo bien;
+- 🟡 amarillo: hubo algo para revisar (nivel bajo, 10 min o más sin sensor, 30 min o más sin WiFi, o un reinicio que no fue por software ni por un corte de luz);
+- 🟠 naranja: el agua está baja en este momento.
+
+Cada resumen trae:
 - 🌡️ temperatura y 💧 humedad: promedio, mínima y máxima;
 - ⏱️ horas prendido del humidificador, la calefacción y el extractor;
 - 🚰 nivel de agua: cuántas veces bajó y cuánto tiempo estuvo bajo;

@@ -208,6 +208,7 @@ NotifyKind notifyPending = NOTIFY_NONE;
 unsigned long notifyRetryAt = 0;
 bool notifyRetrying = false;
 unsigned long waterLowSince = 0;      // Desde cuándo está el nivel bajo
+unsigned long waterLowLastMs = 0;     // Cuánto duró la última vez que estuvo bajo (para el aviso de restablecido)
 unsigned long lastLowNoticeAt = 0;    // Último aviso de nivel bajo enviado (para el recordatorio)
 bool lowNoticeSent = false;
 String notifyLastError;
@@ -1346,6 +1347,7 @@ void waterLevelChanged(bool countEvent = true) {
   } else if (notifyPending == NOTIFY_LOW) {
     notifyPending = NOTIFY_NONE;  // Nunca se llegó a avisar que bajó: no hay nada que contar
   } else if (lowNoticeSent) {
+    waterLowLastMs = millis() - waterLowSince;
     notifyPending = floatEnabled ? NOTIFY_RESTORED : NOTIFY_NONE;
     lowNoticeSent = false;
   } else {
@@ -1424,8 +1426,9 @@ bool isDiscordWebhook(const String &url) {
          url.startsWith("https://canary.discord.com/api/webhooks/");
 }
 
-// Manda un mensaje al canal. Devuelve true si Discord lo aceptó; si no, deja el motivo en notifyLastError.
-bool sendDiscord(const String &url, const String &text) {
+// Manda un mensaje al canal (payload JSON de webhook). Devuelve true si Discord lo aceptó;
+// si no, deja el motivo en notifyLastError.
+bool sendDiscord(const String &url, const String &payload) {
   if (WiFi.status() != WL_CONNECTED) {
     notifyLastError = "sin WiFi";
     return false;
@@ -1441,7 +1444,7 @@ bool sendDiscord(const String &url, const String &text) {
     return false;
   }
   http.addHeader("Content-Type", "application/json");
-  int code = http.POST("{\"content\":" + jsonString(text) + "}");
+  int code = http.POST(payload);
   if (code == 200 || code == 204) {
     http.end();
     notifyLastError = "";
@@ -1461,15 +1464,69 @@ String hoursText(unsigned long ms) {
   return String(h) + " h";
 }
 
-String notifyText(NotifyKind kind) {
+// ---- Mensajes con formato (embeds de Discord) ----
+static const uint32_t COLOR_ALERT = 0xE67E22;    // Naranja: nivel bajo
+static const uint32_t COLOR_REMIND = 0xF1C40F;   // Amarillo: recordatorio
+static const uint32_t COLOR_OK = 0x2ECC71;       // Verde: todo bien / restablecido
+static const uint32_t COLOR_INFO = 0x5B8DEF;     // Azul: prueba / resumen
+
+String embedField(const String &name, const String &value, bool inlineField) {
+  return "{\"name\":" + jsonString(name) + ",\"value\":" + jsonString(value) +
+         ",\"inline\":" + (inlineField ? "true" : "false") + "}";
+}
+
+// Fecha y hora UTC en ISO 8601 para el pie del mensaje (Discord la muestra en la hora de cada uno)
+String isoNow() {
+  time_t now = time(nullptr);
+  if (now < TIME_VALID_AFTER) return "";
+  struct tm t;
+  gmtime_r(&now, &t);
+  char buf[24];
+  strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &t);
+  return buf;
+}
+
+// fields: lista ya armada con embedField() separados por coma (puede ir vacía)
+String embedPayload(const String &title, const String &description, uint32_t color, const String &fields) {
+  String ts = isoNow();
+  String embed = "{\"title\":" + jsonString(title) +
+                 ",\"description\":" + jsonString(description) +
+                 ",\"color\":" + String(color);
+  if (fields.length()) embed += ",\"fields\":[" + fields + "]";
+  embed += ",\"footer\":{\"text\":" + jsonString("🍄 " + deviceName + " · v" + String(FW_VERSION)) + "}";
+  if (ts.length()) embed += ",\"timestamp\":\"" + ts + "\"";
+  embed += "}";
+  return "{\"username\":" + jsonString(deviceName) + ",\"embeds\":[" + embed + "]}";
+}
+
+// Qué se apagó por el nivel bajo, para contarlo en el aviso
+String waterCutsText() {
+  String cuts;
+  if (floatCutHum) cuts += "humidificador";
+  if (floatCutExt) cuts += String(cuts.length() ? " y " : "") + "extractor";
+  return cuts;
+}
+
+String notifyPayload(NotifyKind kind) {
+  String cuts = waterCutsText();
+  String cutsLine = cuts.length() ? "\n\n🔌 Apagado hasta que se restablezca: **" + cuts + "**" : "";
   switch (kind) {
     case NOTIFY_LOW:
-      return "⚠️ " + deviceName + ": el agua llegó a un nivel por debajo del recomendado";
-    case NOTIFY_RESTORED:
-      return "✅ " + deviceName + ": nivel de agua restablecido";
+      return embedPayload("⚠️ Nivel de agua bajo",
+                          "El agua de **" + deviceName + "** llegó a un nivel por debajo del recomendado." + cutsLine +
+                              "\n\n💧 Rellená el tanque del humidificador.",
+                          COLOR_ALERT, "");
     case NOTIFY_REMINDER:
-      return "⏰ " + deviceName + ": recordatorio, el agua sigue por debajo del nivel recomendado (hace " +
-             hoursText(millis() - waterLowSince) + ")";
+      return embedPayload("⏰ El agua sigue baja",
+                          "Hace **" + hoursText(millis() - waterLowSince) + "** que el agua de **" + deviceName +
+                              "** está por debajo del nivel recomendado." + cutsLine,
+                          COLOR_REMIND, "");
+    case NOTIFY_RESTORED:
+      return embedPayload("✅ Nivel de agua restablecido",
+                          "El agua de **" + deviceName + "** volvió al nivel recomendado." +
+                              (cuts.length() ? "\n\n🔌 " + cuts + " de nuevo en control automático." : String("")) +
+                              "\n\n⏱️ Estuvo bajo **" + hoursText(waterLowLastMs) + "**.",
+                          COLOR_OK, "");
     default:
       return "";
   }
@@ -1488,7 +1545,7 @@ void updateNotify() {
   if (notifyRetrying && (long)(millis() - notifyRetryAt) < 0) return;
 
   NotifyKind kind = notifyPending;
-  if (sendDiscord(discordUrl, notifyText(kind))) {
+  if (sendDiscord(discordUrl, notifyPayload(kind))) {
     notifyPending = NOTIFY_NONE;
     notifyRetrying = false;
     if (kind == NOTIFY_LOW || kind == NOTIFY_REMINDER) {
@@ -1707,51 +1764,70 @@ String plural(uint32_t n, const char *one, const char *many) {
   return String(n) + " " + (n == 1 ? one : many);
 }
 
+// "lun 17/11" o "lun 17/11 09:00" en hora de Argentina
+String localDay(uint32_t epoch, bool withTime) {
+  static const char *DAYS[] = {"dom", "lun", "mar", "mié", "jue", "vie", "sáb"};
+  time_t local = (time_t)epoch + LOCAL_UTC_OFFSET_SEC;
+  struct tm t;
+  gmtime_r(&local, &t);
+  return String(DAYS[t.tm_wday]) + " " + localDate(epoch, withTime);
+}
+
 String buildSummary(bool weekly) {
   const PeriodStats &st = weekly ? weekStats : dayStats;
   time_t now = time(nullptr);
-  String text = "📊 **" + deviceName + " · resumen " + (weekly ? "semanal" : "diario") + "**";
+  String title = String(weekly ? "📊 Resumen semanal" : "🗓️ Resumen del día") + " · " + deviceName;
+  String desc;
   if (now >= TIME_VALID_AFTER) {
     uint32_t from = st.since ? st.since : (uint32_t)now - (weekly ? 7 * 86400UL : 86400UL);
-    text += " (" + localDate(from, !weekly) + " → " + localDate((uint32_t)now, !weekly) + ")";
+    desc = "Del **" + localDay(from, !weekly) + "** al **" + localDay((uint32_t)now, !weekly) + "**";
   }
-  text += "\n";
+
+  // Si algo anduvo mal, el color lo muestra de un vistazo
+  bool issues = st.lowEvents || st.lowSec || st.sensorDownSec >= 600 || st.wifiDownSec >= 1800 ||
+                (st.lastReset && st.lastReset != ESP_RST_POWERON);
+  bool lowNow = floatEnabled && waterEmpty;
+
+  String fields;
+  auto add = [&](const String &f) { fields += String(fields.length() ? "," : "") + f; };
 
   PeriodInflux inf;
   fetchPeriodInflux(weekly, inf);
+  if (inf.ok && (inf.hasTemp || inf.hasHum)) {
+    if (inf.hasTemp)
+      add(embedField("🌡️ Temperatura", "**" + dec1(inf.tMean) + " °C** promedio\n▾ " + dec1(inf.tMin) + "  ·  ▴ " + dec1(inf.tMax), true));
+    if (inf.hasHum)
+      add(embedField("💧 Humedad", "**" + dec1(inf.hMean) + " %** promedio\n▾ " + dec1(inf.hMin) + "  ·  ▴ " + dec1(inf.hMax), true));
+  } else if (inf.ok) {
+    add(embedField("🌡️ Ambiente", "_Sin lecturas en el historial_", true));
+  }
+
+  String water;
+  if (!floatEnabled) water = "_Flotante desactivado_";
+  else if (!st.lowEvents && !st.lowSec) water = "✅ **Siempre OK**";
+  else water = "⚠️ Bajó **" + plural(st.lowEvents, "vez", "veces") + "**\n" + durationText(st.lowSec) + " por debajo";
+  if (lowNow) water += "\n🔴 **Ahora está bajo**";
+  add(embedField("🚰 Nivel de agua", water, true));
+
   if (inf.ok) {
-    if (inf.hasTemp) text += "🌡️ Temperatura: prom " + dec1(inf.tMean) + " °C · mín " + dec1(inf.tMin) + " · máx " + dec1(inf.tMax) + "\n";
-    if (inf.hasHum) text += "💧 Humedad: prom " + dec1(inf.hMean) + " % · mín " + dec1(inf.hMin) + " · máx " + dec1(inf.hMax) + "\n";
-    if (!inf.hasTemp && !inf.hasHum) text += "🌡️ Sin lecturas de temperatura y humedad en el historial\n";
-    String on;
-    if (inf.humSec >= 0) on += "humidificador " + durationText((uint32_t)inf.humSec);
-    if (inf.heatSec >= 0) on += String(on.length() ? " · " : "") + "calefacción " + durationText((uint32_t)inf.heatSec);
-    if (inf.extSec >= 0) on += String(on.length() ? " · " : "") + "extractor " + durationText((uint32_t)inf.extSec);
-    if (on.length()) text += "⏱️ Prendido: " + on + "\n";
+    if (inf.humSec >= 0) add(embedField("💨 Humidificador", "**" + durationText((uint32_t)inf.humSec) + "** prendido", true));
+    if (inf.heatSec >= 0) add(embedField("🔥 Calefacción", "**" + durationText((uint32_t)inf.heatSec) + "** prendida", true));
+    if (inf.extSec >= 0) add(embedField("🌀 Extractor", "**" + durationText((uint32_t)inf.extSec) + "** prendido", true));
   } else if (inf.error == "sin historial") {
-    text += "🌡️ Temperatura, humedad y horas prendido: activá el historial (InfluxDB) para verlos\n";
+    add(embedField("📈 Historial", "_Activá el historial (InfluxDB) para ver temperatura, humedad y horas prendido._", false));
   } else {
-    text += "🌡️ No se pudieron leer los datos de InfluxDB: " + inf.error + "\n";
+    add(embedField("📈 Historial", "_No se pudieron leer los datos de InfluxDB: " + inf.error + "_", false));
   }
 
-  text += "🚰 Nivel de agua: ";
-  if (!floatEnabled) {
-    text += "flotante desactivado";
-  } else if (!st.lowEvents && !st.lowSec) {
-    text += "siempre OK";
-  } else {
-    text += "bajó " + plural(st.lowEvents, "vez", "veces") + " · " + durationText(st.lowSec) + " por debajo del recomendado";
-    if (waterEmpty) text += " (sigue bajo)";
-  }
-  text += "\n";
+  String device = "🔄 " + plural(st.boots, "arranque", "arranques");
+  if (st.lastReset) device += String(" · último por ") + resetReasonText((esp_reset_reason_t)st.lastReset);
+  device += "\n📡 Sin WiFi: **" + (st.wifiDownSec ? durationText(st.wifiDownSec) : String("nunca")) + "**";
+  device += "\n🔬 Sensor: " + plural(st.sensorResets, "reinicio", "reinicios") + " · " +
+            (st.sensorDownSec ? durationText(st.sensorDownSec) + " sin lecturas" : String("siempre leyó"));
+  device += "\n⏳ Encendido hace " + durationText(millis() / 1000);
+  add(embedField("🖥️ Equipo", device, false));
 
-  text += "🖥️ Equipo: " + plural(st.boots, "arranque", "arranques");
-  if (st.lastReset) text += String(" (último: ") + resetReasonText((esp_reset_reason_t)st.lastReset) + ")";
-  text += " · sensor: " + plural(st.sensorResets, "reinicio", "reinicios") + ", " + durationText(st.sensorDownSec) + " sin lecturas";
-  text += " · sin WiFi " + durationText(st.wifiDownSec);
-  text += " · encendido hace " + durationText(millis() / 1000);
-  text += " · versión " + String(FW_VERSION);
-  return text;
+  return embedPayload(title, desc, lowNow ? COLOR_ALERT : issues ? COLOR_REMIND : COLOR_OK, fields);
 }
 
 // Arma y manda un resumen. reset = true en los programados (pone en cero sus contadores).
@@ -1945,7 +2021,10 @@ void handleNotifyTest() {
     sendNotifyError("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)");
     return;
   }
-  if (sendDiscord(url, "🔔 " + deviceName + ": prueba de aviso")) {
+  String payload = embedPayload("🔔 Prueba de aviso",
+                                "Listo: las notificaciones de **" + deviceName + "** van a llegar a este canal.",
+                                COLOR_INFO, "");
+  if (sendDiscord(url, payload)) {
     server.send(200, "application/json", notifyJson());
   } else {
     server.send(502, "application/json", "{\"error\":" + jsonString(notifyLastError) + "}");
