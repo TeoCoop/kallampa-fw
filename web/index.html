@@ -617,9 +617,12 @@
 
   .form-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
   }
+
+  .history-grid .field.wide { grid-column: 1 / -1; }
 
   .form-actions button.secondary { height: 36px; padding: 0 14px; font-size: 14px; }
 
@@ -864,7 +867,7 @@
       <section class="card strip" id="water-strip" hidden>
         <span class="label">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 12c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/><path d="M2 18c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1"/></svg>
-          Tanque de agua
+          Nivel de agua
         </span>
         <span class="actuator" id="water-now">—</span>
       </section>
@@ -1026,7 +1029,7 @@
 
       <section class="card control">
         <div class="card-header">
-          <span class="title">Tanque de agua</span>
+          <span class="title">Control de nivel de agua</span>
           <div class="header-actions">
             <span class="badge off" id="float-badge">DESACTIVADO</span>
             <label class="switch" title="Flotante activo">
@@ -1039,7 +1042,7 @@
         <details class="adjust">
           <summary>Ajustar</summary>
           <div class="adjust-body">
-            <p class="help">Cuando el flotante indica que el tanque está vacío, apaga lo que elijas hasta que se vuelva a llenar.</p>
+            <p class="help">Cuando el flotante indica que el agua está por debajo del nivel recomendado, apaga lo que elijas hasta que se restablezca.</p>
             <div class="options">
               <label class="option">
                 <span>Apagar el humidificador</span>
@@ -1056,6 +1059,25 @@
                 </span>
               </label>
             </div>
+          </div>
+        </details>
+        <details class="adjust">
+          <summary>Avisos</summary>
+          <div class="adjust-body">
+            <p class="help">Elegí a qué canal de Discord llega el aviso cuando el nivel baja, y cuando se restablece. Mientras siga bajo, manda un recordatorio cada 5 h. En Discord: Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook.</p>
+            <form id="notify-form" class="history-grid" novalidate>
+              <div class="field wide">
+                <label for="notify-url">Webhook del canal de Discord</label>
+                <input id="notify-url" type="password" placeholder="https://discord.com/api/webhooks/…" autocomplete="new-password" spellcheck="false">
+              </div>
+            </form>
+            <div class="form-actions">
+              <button type="button" class="secondary" id="notify-clear">Quitar</button>
+              <button type="button" class="secondary" id="notify-test">Probar aviso</button>
+              <button type="submit" form="notify-form" id="notify-save">Guardar</button>
+            </div>
+            <p class="help" id="notify-status"></p>
+            <p class="message" id="notify-message" role="status"></p>
           </div>
         </details>
         <p class="message" id="float-message" role="status"></p>
@@ -1255,7 +1277,7 @@
       if (!extEnabledSaved) {
         node.textContent = id === "ext-now" ? "Desactivado" : "Desactivado: el extractor queda apagado.";
       } else if (extPaused) {
-        node.textContent = id === "ext-now" ? "En pausa · sin agua" : "En pausa por falta de agua: vuelve a arrancar cuando se llene el tanque.";
+        node.textContent = id === "ext-now" ? "En pausa · nivel bajo" : "En pausa por nivel de agua bajo: vuelve a arrancar cuando se restablezca.";
       } else if (extWaitingHum) {
         node.textContent = id === "ext-now" ? "En espera · humedad baja"
           : "En espera: la humedad está debajo de " + extHumMinSaved + " %; se prende cuando suba.";
@@ -1383,17 +1405,17 @@
     const water = data.water ?? null;
     tank.water = water;
     const empty = water === "empty";
-    $("float-badge").textContent = !tank.enabled ? "DESACTIVADO" : empty ? "VACÍO" : "CON AGUA";
+    $("float-badge").textContent = !tank.enabled ? "DESACTIVADO" : empty ? "NIVEL BAJO" : "NIVEL OK";
     $("float-badge").className = "badge" + (!tank.enabled ? " off" : empty ? " alert" : "");
 
     const cuts = [tank.cutHum && "humidificador", tank.cutExt && "extractor"].filter(Boolean);
     const cutText = cuts.length ? cuts.join(" y ") : "nada";
     $("float-status").textContent = !tank.enabled ? "Desactivado: no se tiene en cuenta el nivel de agua."
-      : empty ? (cuts.length ? "Vacío: " + cutText + " apagado" + (cuts.length > 1 ? "s" : "") + " hasta que se llene." : "Vacío. No se apaga nada (elegilo en Ajustar).")
-      : "Con agua. Si se vacía, se apaga: " + cutText + ".";
+      : empty ? (cuts.length ? "Por debajo del nivel recomendado: " + cutText + " apagado" + (cuts.length > 1 ? "s" : "") + " hasta que se restablezca." : "Por debajo del nivel recomendado. No se apaga nada (elegilo en Ajustar).")
+      : "Nivel OK. Si baja, se apaga: " + cutText + ".";
 
     $("water-strip").hidden = !tank.enabled;
-    $("water-now").textContent = empty ? "Vacío" : "Con agua";
+    $("water-now").textContent = empty ? "Bajo" : "OK";
     $("water-now").classList.toggle("alert", empty);
   }
 
@@ -1426,6 +1448,90 @@
   }
 
   for (const id of Object.values(floatInputs)) $(id).addEventListener("change", saveFloat);
+
+  // ---- Avisos por Discord ----
+  let notify = null;
+
+  function renderNotify() {
+    if (!notify) return;
+    const status = $("notify-status");
+    const failing = notify.discordSet && notify.lastError;
+    status.style.color = failing ? "var(--err)" : "";
+    status.textContent = !notify.discordSet ? "Sin avisos."
+      : failing ? "Último intento: " + notify.lastError
+      : "Avisos activos en Discord · recordatorio cada " + notify.reminderHours + " h mientras el nivel siga bajo.";
+    $("notify-url").placeholder = notify.discordSet ? "guardado — pegá otro para cambiar de canal" : "https://discord.com/api/webhooks/…";
+    $("notify-clear").hidden = !notify.discordSet;
+  }
+
+  async function loadNotify() {
+    try {
+      const res = await fetch("/notify", { cache: "no-store" });
+      if (!res.ok) throw new Error(res.status);
+      notify = await res.json();
+      renderNotify();
+    } catch {
+      // Se reintenta en la próxima carga
+    }
+  }
+
+  const webhookOk = (url) => /^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(url);
+
+  async function saveNotify(url) {
+    const ok = !url || webhookOk(url);
+    $("notify-url").setAttribute("aria-invalid", !ok);
+    if (!ok) {
+      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "notify-message");
+      return;
+    }
+    $("notify-save").disabled = true;
+    try {
+      const res = await fetch("/notify", { method: "POST", body: new URLSearchParams({ discordUrl: url }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al guardar.");
+      notify = data;
+      $("notify-url").value = "";
+      renderNotify();
+      showMessage(url ? "Guardado." : "Avisos desactivados.", "ok", "notify-message");
+    } catch (err) {
+      showMessage(errorText(err), "error", "notify-message");
+    } finally {
+      $("notify-save").disabled = false;
+    }
+  }
+
+  $("notify-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const url = $("notify-url").value.trim();
+    if (!url) {
+      showMessage("Pegá el webhook del canal de Discord.", "error", "notify-message");
+      return;
+    }
+    saveNotify(url);
+  });
+
+  $("notify-clear").addEventListener("click", () => saveNotify(""));
+
+  // Prueba con lo que está en el campo (sin guardarlo) o con el webhook guardado
+  $("notify-test").addEventListener("click", async () => {
+    const url = $("notify-url").value.trim();
+    if (url && !webhookOk(url)) {
+      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "notify-message");
+      return;
+    }
+    $("notify-test").disabled = true;
+    showMessage("Enviando…", "ok", "notify-message");
+    try {
+      const res = await fetch("/notify/test", { method: "POST", body: new URLSearchParams({ discordUrl: url }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Error al enviar.");
+      showMessage("Listo: revisá el canal de Discord." + (url ? " Acordate de Guardar." : ""), "ok", "notify-message");
+    } catch (err) {
+      showMessage(errorText(err), "error", "notify-message");
+    } finally {
+      $("notify-test").disabled = false;
+    }
+  });
 
   // Controles por rango (humedad y calefacción): interruptor + mínimo/máximo con histéresis en el ESP32
   function rangeControl({ prefix, url, minParam, maxParam, lo, hi, invalidText, extra = {}, checks = {}, onSaved }) {
@@ -1679,7 +1785,7 @@
       }
       if (data?.water === "empty") {
         const ind = el("span", "indicator alert", "AGUA");
-        ind.title = "Tanque de agua vacío";
+        ind.title = "Agua por debajo del nivel recomendado";
         indicators.append(ind);
       }
       row.append(indicators);
@@ -1742,7 +1848,7 @@
     $("hum-relearn").hidden = !hcfg?.smart;
     $("hum-mode").textContent = !humidity.enabled ? "Desactivado: el humidificador queda apagado."
       : !data.ok ? "Sin lecturas del sensor: humidificador apagado."
-      : humNoWater ? "Sin agua en el tanque: humidificador apagado hasta que se llene."
+      : humNoWater ? "Nivel de agua bajo: humidificador apagado hasta que se restablezca."
       : humRegulating ? "Regulando a " + humTarget + " · prende " + data.humPower + " % de cada minuto · " + humState
       : humLearning ? "Aprendiendo cómo responde la carpa" + humLearnText + " · " + humState
       : "Humidificador " + humState + " · mantiene entre " + humidity.min + " y " + humidity.max + " %";
@@ -2491,7 +2597,7 @@
     }
   });
 
-  Promise.all([loadDevice(), humidity.load(), heating.load(), loadExtractor(), loadFloat()]).then(() => {
+  Promise.all([loadDevice(), humidity.load(), heating.load(), loadExtractor(), loadFloat(), loadNotify()]).then(() => {
     update().then(loadDevices);
     loadChart();
   });

@@ -39,6 +39,8 @@ static const int FLOAT_EMPTY_LEVEL = LOW;     // Este flotante cierra el circuit
 static const unsigned long EXTRACTOR_MAX_SEC = 86400;  // 24 h
 static const unsigned long SENSOR_INTERVAL_MS = 2500;  // El DHT22 necesita al menos 2 s entre lecturas (el SHT30 usa lo mismo)
 static const unsigned long FLOAT_DEBOUNCE_MS = 3000;  // El flotante tiene que quedarse quieto 3 s (el agua se mueve)
+static const unsigned long LOW_REMINDER_MS = 5UL * 3600 * 1000;  // Recordatorio por Discord mientras el nivel siga bajo
+static const unsigned long NOTIFY_RETRY_MS = 60000;              // Si falla el aviso, se reintenta al minuto
 static const unsigned long SENSOR_GRACE_MS = 2UL * 60 * 1000;  // Si falla, se sigue con la última lectura hasta 2 min
 static const uint8_t SENSOR_FAILS_BEFORE_RESET = 3;  // Lecturas fallidas seguidas antes de reiniciar el sensor
 static const unsigned long SENSOR_POWER_OFF_MS = 1000;  // Tiempo sin alimentación al reiniciarlo
@@ -189,13 +191,24 @@ bool extHumEnabled = false;  // No prender el extractor con humedad baja
 int extHumMin = 80;
 bool extWaitingHum = false;  // Le toca prender pero la humedad no lo deja
 
-// Flotante del tanque de agua
+// Flotante: control de nivel de agua
 bool floatEnabled = false;
 bool floatCutHum = true;   // Sin agua se apaga el humidificador
 bool floatCutExt = false;  // Sin agua se pausa el extractor
 bool waterEmpty = false;   // Estado ya filtrado por el antirrebote
 bool floatRaw = false;     // Última lectura cruda (true = vacío)
 unsigned long floatChangedAt = 0;
+
+// Avisos por Discord del nivel de agua
+enum NotifyKind : uint8_t { NOTIFY_NONE, NOTIFY_LOW, NOTIFY_RESTORED, NOTIFY_REMINDER };
+String discordUrl;                    // Webhook del canal (vacío = sin avisos)
+NotifyKind notifyPending = NOTIFY_NONE;
+unsigned long notifyRetryAt = 0;
+bool notifyRetrying = false;
+unsigned long waterLowSince = 0;      // Desde cuándo está el nivel bajo
+unsigned long lastLowNoticeAt = 0;    // Último aviso de nivel bajo enviado (para el recordatorio)
+bool lowNoticeSent = false;
+String notifyLastError;
 
 // Historial en InfluxDB
 bool histEnabled = false;
@@ -1273,6 +1286,24 @@ void handlePostExtractor() {
 
 // ---- Flotante del tanque de agua ----
 
+// El nivel cambió (o se activó/desactivó el flotante): prepara el aviso que corresponde
+void waterLevelChanged() {
+  bool low = floatEnabled && waterEmpty;
+  if (low) {
+    waterLowSince = millis();
+    lowNoticeSent = false;
+    notifyPending = NOTIFY_LOW;
+  } else if (notifyPending == NOTIFY_LOW) {
+    notifyPending = NOTIFY_NONE;  // Nunca se llegó a avisar que bajó: no hay nada que contar
+  } else if (lowNoticeSent) {
+    notifyPending = floatEnabled ? NOTIFY_RESTORED : NOTIFY_NONE;
+    lowNoticeSent = false;
+  } else {
+    notifyPending = NOTIFY_NONE;
+  }
+  notifyRetrying = false;
+}
+
 // Vuelve a decidir humidificador y extractor según el agua
 void applyWaterCuts(bool extWasCut) {
   updateHumidifier();
@@ -1291,8 +1322,9 @@ void updateFloat() {
   bool extWasCut = extCutByWater();
   waterEmpty = raw;
   if (floatEnabled) {
-    logMsg(waterEmpty ? "Tanque de agua VACÍO" : "Tanque de agua con agua");
+    logMsg(waterEmpty ? "Nivel de agua por debajo del recomendado" : "Nivel de agua restablecido");
     applyWaterCuts(extWasCut);
+    waterLevelChanged();
   }
 }
 
@@ -1313,16 +1345,156 @@ void handlePostFloat() {
     return;
   }
   bool extWasCut = extCutByWater();
+  bool wasEnabled = floatEnabled;
   floatEnabled = server.arg("enabled") == "1";
   floatCutHum = server.arg("cutHum") == "1";
   floatCutExt = server.arg("cutExt") == "1";
   prefs.putBool("floatEn", floatEnabled);
   prefs.putBool("floatHum", floatCutHum);
   prefs.putBool("floatExt", floatCutExt);
-  logMsg("Flotante: activo=%d apaga humidificador=%d apaga extractor=%d (tanque %s)",
-         floatEnabled, floatCutHum, floatCutExt, waterEmpty ? "vacío" : "con agua");
+  logMsg("Flotante: activo=%d apaga humidificador=%d apaga extractor=%d (nivel %s)",
+         floatEnabled, floatCutHum, floatCutExt, waterEmpty ? "bajo" : "ok");
   applyWaterCuts(extWasCut);
+  if (wasEnabled != floatEnabled) waterLevelChanged();
   server.send(200, "application/json", floatJson());
+}
+
+// ---- Avisos por Discord ----
+
+bool isDiscordWebhook(const String &url) {
+  return url.startsWith("https://discord.com/api/webhooks/") ||
+         url.startsWith("https://discordapp.com/api/webhooks/") ||
+         url.startsWith("https://ptb.discord.com/api/webhooks/") ||
+         url.startsWith("https://canary.discord.com/api/webhooks/");
+}
+
+// Manda un mensaje al canal. Devuelve true si Discord lo aceptó; si no, deja el motivo en notifyLastError.
+bool sendDiscord(const String &url, const String &text) {
+  if (WiFi.status() != WL_CONNECTED) {
+    notifyLastError = "sin WiFi";
+    return false;
+  }
+  WiFiClientSecure secure;
+  HTTPClient http;
+  secure.setInsecure();
+  secure.setHandshakeTimeout(HISTORY_TLS_TIMEOUT_SEC);
+  http.setConnectTimeout(HISTORY_HTTP_TIMEOUT_MS);
+  http.setTimeout(HISTORY_HTTP_TIMEOUT_MS);
+  if (!http.begin(secure, url)) {
+    notifyLastError = "URL inválida";
+    return false;
+  }
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST("{\"content\":" + jsonString(text) + "}");
+  if (code == 200 || code == 204) {
+    http.end();
+    notifyLastError = "";
+    logMsg("Discord: aviso enviado");
+    return true;
+  }
+  notifyLastError = code > 0 ? "Discord respondió " + String(code) : HTTPClient::errorToString(code);
+  if (code == 401 || code == 404) notifyLastError += " (¿webhook borrado o mal copiado?)";
+  http.end();
+  logMsg("Discord: %s", notifyLastError.c_str());
+  return false;
+}
+
+String hoursText(unsigned long ms) {
+  unsigned long h = ms / 3600000UL;
+  if (h == 0) return "menos de 1 h";
+  return String(h) + " h";
+}
+
+String notifyText(NotifyKind kind) {
+  switch (kind) {
+    case NOTIFY_LOW:
+      return "⚠️ " + deviceName + ": el agua llegó a un nivel por debajo del recomendado";
+    case NOTIFY_RESTORED:
+      return "✅ " + deviceName + ": nivel de agua restablecido";
+    case NOTIFY_REMINDER:
+      return "⏰ " + deviceName + ": recordatorio, el agua sigue por debajo del nivel recomendado (hace " +
+             hoursText(millis() - waterLowSince) + ")";
+    default:
+      return "";
+  }
+}
+
+void updateNotify() {
+  if (!discordUrl.length()) {
+    notifyPending = NOTIFY_NONE;
+    return;
+  }
+  if (notifyPending == NOTIFY_NONE && floatEnabled && waterEmpty && lowNoticeSent &&
+      millis() - lastLowNoticeAt >= LOW_REMINDER_MS) {
+    notifyPending = NOTIFY_REMINDER;
+  }
+  if (notifyPending == NOTIFY_NONE) return;
+  if (notifyRetrying && (long)(millis() - notifyRetryAt) < 0) return;
+
+  NotifyKind kind = notifyPending;
+  if (sendDiscord(discordUrl, notifyText(kind))) {
+    notifyPending = NOTIFY_NONE;
+    notifyRetrying = false;
+    if (kind == NOTIFY_LOW || kind == NOTIFY_REMINDER) {
+      lowNoticeSent = true;
+      lastLowNoticeAt = millis();
+    }
+  } else {
+    notifyRetrying = true;
+    notifyRetryAt = millis() + NOTIFY_RETRY_MS;
+  }
+}
+
+String notifyJson() {
+  return "{\"discordSet\":" + String(discordUrl.length() ? "true" : "false") +
+         ",\"reminderHours\":" + String(LOW_REMINDER_MS / 3600000UL) +
+         ",\"lastError\":" + jsonString(notifyLastError) + "}";
+}
+
+void handleGetNotify() {
+  server.send(200, "application/json", notifyJson());
+}
+
+void handlePostNotify() {
+  if (!server.hasArg("discordUrl")) {
+    server.send(400, "application/json", "{\"error\":\"Falta discordUrl\"}");
+    return;
+  }
+  String url = server.arg("discordUrl");
+  url.trim();
+  if (url.length() && !isDiscordWebhook(url)) {
+    server.send(400, "application/json", "{\"error\":\"Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)\"}");
+    return;
+  }
+  bool had = discordUrl.length();
+  discordUrl = url;
+  prefs.putString("discordUrl", discordUrl);
+  notifyLastError = "";
+  notifyRetrying = false;
+  // Si recién se configura y el nivel ya está bajo, avisa ahora
+  if (!had && discordUrl.length() && floatEnabled && waterEmpty && !lowNoticeSent) notifyPending = NOTIFY_LOW;
+  logMsg(discordUrl.length() ? "Avisos: Discord configurado" : "Avisos: desactivados");
+  server.send(200, "application/json", notifyJson());
+}
+
+// Prueba con el webhook del formulario (sin guardarlo) o, si viene vacío, con el guardado
+void handleNotifyTest() {
+  String url = server.arg("discordUrl");
+  url.trim();
+  if (!url.length()) url = discordUrl;
+  if (!url.length()) {
+    server.send(400, "application/json", "{\"error\":\"Pegá el webhook del canal de Discord\"}");
+    return;
+  }
+  if (!isDiscordWebhook(url)) {
+    server.send(400, "application/json", "{\"error\":\"Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)\"}");
+    return;
+  }
+  if (sendDiscord(url, "🔔 " + deviceName + ": prueba de aviso")) {
+    server.send(200, "application/json", notifyJson());
+  } else {
+    server.send(502, "application/json", "{\"error\":" + jsonString(notifyLastError) + "}");
+  }
 }
 
 // ---- Historial en InfluxDB ----
@@ -1741,7 +1913,11 @@ void setup() {
   floatEnabled = prefs.getBool("floatEn", floatEnabled);
   floatCutHum = prefs.getBool("floatHum", floatCutHum);
   floatCutExt = prefs.getBool("floatExt", floatCutExt);
-  if (floatEnabled && waterEmpty) logMsg("Tanque de agua VACÍO");
+  discordUrl = prefs.getString("discordUrl", "");
+  if (floatEnabled && waterEmpty) {
+    logMsg("Nivel de agua por debajo del recomendado");
+    waterLevelChanged();  // Avisa al arrancar: un corte de luz puede haber tapado el cambio
+  }
   histEnabled = prefs.getBool("histEn", histEnabled);
   influxUrl = prefs.getString("influxUrl", "");
   influxOrg = prefs.getString("influxOrg", "");
@@ -1801,6 +1977,9 @@ void setup() {
   server.on("/extractor", HTTP_POST, handlePostExtractor);
   server.on("/float", HTTP_GET, handleGetFloat);
   server.on("/float", HTTP_POST, handlePostFloat);
+  server.on("/notify", HTTP_GET, handleGetNotify);
+  server.on("/notify", HTTP_POST, handlePostNotify);
+  server.on("/notify/test", HTTP_POST, handleNotifyTest);
   server.begin();
 
   restartExtractorCycle();
@@ -1817,6 +1996,7 @@ void loop() {
   }
 
   updateFloat();
+  updateNotify();
   updateExtractor();
   updateDiscovery();
   updateHistory();

@@ -26,7 +26,7 @@ Controlador de fructificación para cultivo de hongos basado en ESP32 DevKit (Pl
 | Relé calefacción | DC− (GND) | GND | |
 | Relé calefacción | IN | GPIO25 | Señal del generador de calor. |
 | Relé calefacción | COM + NO | Cable de fase del generador de calor | Cortar el cable de fase y conectar un extremo a COM y el otro a NO. **220V: hacerlo sin tensión y bien aislado.** Revisar que el consumo del calefactor no supere los 10A del relé. |
-| Flotante del tanque | Cable 1 / Cable 2 | GPIO32 / GND | Da lo mismo cuál va a cada lado. El flotante usado **cierra el circuito cuando el tanque está vacío** y lo abre con agua. Usa el pull-up interno, no lleva resistencia. |
+| Flotante (nivel de agua) | Cable 1 / Cable 2 | GPIO32 / GND | Da lo mismo cuál va a cada lado. El flotante usado **cierra el circuito cuando el agua está por debajo del nivel** y lo abre con nivel OK. Usa el pull-up interno, no lleva resistencia. |
 | Botón BOOT | — | GPIO0 | Ya viene en la placa. Mantenerlo apretado al encender borra las credenciales WiFi. |
 
 Se conecta **un solo sensor**, DHT22 o SHT30, y se elige cuál en **Configuración → Equipo → Sensor** (por defecto DHT22). El cambio se aplica sin reiniciar: el sensor se apaga y vuelve a prender con los pines del tipo elegido, y mientras tanto los controles siguen con la última lectura.
@@ -93,16 +93,32 @@ En **Ajustar** también está **No prender con humedad baja** (desactivado por d
 - Si al activar el ciclo o guardar la humedad ya está baja, arranca en espera en vez de prendido.
 - En el Registro aparece "Extractor en espera: humedad debajo de X %".
 
-## Tanque de agua (flotante)
+## Control de nivel de agua (flotante)
 
-Un flotante en el tanque del humidificador avisa cuando se queda sin agua. En la tarjeta **Tanque de agua** del panel:
+Un flotante en el tanque del humidificador avisa cuando el agua queda por debajo del nivel recomendado. En la tarjeta **Control de nivel de agua** del panel:
 
 - El interruptor activa o desactiva el flotante. Desactivado (por defecto), el nivel de agua no se tiene en cuenta.
-- En **Ajustar** se elige qué se apaga cuando el tanque está vacío: el **humidificador** (por defecto), el **extractor** o ambos.
-- Sin agua, el humidificador queda apagado aunque la humedad esté baja, y el ciclo del extractor queda en pausa. Cuando se vuelve a llenar, el humidificador retoma el control y el extractor reinicia el ciclo desde la fase encendida.
-- El estado cambia recién cuando el flotante se queda quieto 3 s, para que el movimiento del agua no lo haga saltar. En el Registro aparece "Tanque de agua VACÍO" / "Tanque de agua con agua".
-- Si el cable del flotante se corta, el equipo lo toma como "con agua".
-- Si se usa un flotante que funciona al revés (abre el circuito cuando está vacío), cambiar `FLOAT_EMPTY_LEVEL` a `HIGH` en `src/main.cpp`.
+- En **Ajustar** se elige qué se apaga cuando el nivel está bajo: el **humidificador** (por defecto), el **extractor** o ambos.
+- Con el nivel bajo, el humidificador queda apagado aunque la humedad esté baja, y el ciclo del extractor queda en pausa. Cuando se restablece el nivel, el humidificador retoma el control y el extractor reinicia el ciclo desde la fase encendida.
+- El estado cambia recién cuando el flotante se queda quieto 3 s, para que el movimiento del agua no lo haga saltar. En el Registro aparece "Nivel de agua por debajo del recomendado" / "Nivel de agua restablecido".
+- Si el cable del flotante se corta, el equipo lo toma como "nivel OK".
+- Si se usa un flotante que funciona al revés (abre el circuito con el nivel bajo), cambiar `FLOAT_EMPTY_LEVEL` a `HIGH` en `src/main.cpp`.
+
+### Avisos por Discord
+
+En **Avisos**, dentro de la misma tarjeta, se elige a qué canal de Discord llegan los mensajes:
+
+1. En Discord: **Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook**.
+2. Pegar la URL en el panel y tocar **Probar aviso** (llega "🔔 … prueba de aviso"). Después, **Guardar**.
+3. Para cambiar de canal, pegar el webhook de otro canal y guardar. **Quitar** desactiva los avisos.
+
+Mensajes (solo con el flotante activo):
+
+- "⚠️ <equipo>: el agua llegó a un nivel por debajo del recomendado", cuando baja el nivel. También al arrancar si ya estaba bajo, por ejemplo después de un corte de luz.
+- "⏰ <equipo>: recordatorio, el agua sigue por debajo del nivel recomendado (hace X h)", **cada 5 h** mientras siga bajo (`LOW_REMINDER_MS` en `src/main.cpp`).
+- "✅ <equipo>: nivel de agua restablecido", cuando vuelve a estar bien.
+
+Si no hay WiFi o Discord no responde, se reintenta cada minuto y el error se ve en el Registro y en la tarjeta. El control no se frena. El webhook se guarda en el equipo y el panel nunca lo muestra.
 
 ## Primer uso
 
@@ -236,7 +252,7 @@ La tarjeta **Registro**, al final del panel, muestra los últimos 100 mensajes d
 | `GET /history?range=1h\|2h\|6h\|24h\|7d&kind=temp\|hum` | CSV de InfluxDB por ventana con `_time` y, con `kind=temp` (por defecto), `temperatura` (promedio) y `calefaccion_seg` (suma); con `kind=hum`, `humedad`, `humidificador_seg` y `extractor_seg`; el header `X-Window-Min` indica el tamaño de la ventana. 409 si el historial no está configurado, 502 si InfluxDB responde error |
 | `POST /history-test` | Toma una muestra y la envía ya; responde el estado o `{"error":"…"}` con el motivo |
 | `GET /devices` | Controladores encontrados en la red, este primero: `[{"name":"carpa-1","ip":"…","self":true}, …]` |
-| `/sensors` | `{"temperature":24.3,"humidity":81.2,"ok":true,"retrying":false,"humidifier":false,"heater":false,"extractor":true,"extractorPaused":false,"extractorWaitingHum":false,"extractorRemaining":12,"extractorRemainingMs":11450,"water":"ok"}` (`ok`: hay una lectura válida de hace menos de 2 min; `retrying`: la última lectura falló y se usa la anterior; `extractorRemaining`: segundos hasta el próximo cambio (redondeado para arriba), `null` si el ciclo está desactivado, en pausa o en espera; `extractorRemainingMs`: lo mismo en milisegundos, que usa el panel para que la cuenta regresiva cambie justo con el relé; `extractorPaused`: ciclo en pausa por falta de agua; `extractorWaitingHum`: le toca prender pero espera que suba la humedad; `water`: `"ok"`, `"empty"` o `null` si el flotante está desactivado). Permite lecturas desde otros equipos (CORS) |
+| `/sensors` | `{"temperature":24.3,"humidity":81.2,"ok":true,"retrying":false,"humidifier":false,"heater":false,"extractor":true,"extractorPaused":false,"extractorWaitingHum":false,"extractorRemaining":12,"extractorRemainingMs":11450,"water":"ok"}` (`ok`: hay una lectura válida de hace menos de 2 min; `retrying`: la última lectura falló y se usa la anterior; `extractorRemaining`: segundos hasta el próximo cambio (redondeado para arriba), `null` si el ciclo está desactivado, en pausa o en espera; `extractorRemainingMs`: lo mismo en milisegundos, que usa el panel para que la cuenta regresiva cambie justo con el relé; `extractorPaused`: ciclo en pausa por falta de agua; `extractorWaitingHum`: le toca prender pero espera que suba la humedad; `water`: `"ok"`, `"empty"` (nivel por debajo del recomendado) o `null` si el flotante está desactivado). Permite lecturas desde otros equipos (CORS) |
 | `GET /config` | Control de humedad: `{"enabled":true,"humMin":85,"humMax":95}` |
 | `POST /config` | Parámetros de formulario `enabled` (`1`/`0`, opcional), `humMin` y `humMax`; responde la config guardada o 400 si no es válida |
 | `GET /heater` | `{"enabled":false,"tempMin":20.0,"tempMax":24.0}` |
@@ -245,3 +261,6 @@ La tarjeta **Registro**, al final del panel, muestra los últimos 100 mensajes d
 | `POST /extractor` | Parámetros de formulario `enabled` (`1`/`0`), `offSec` y `onSec` (1 a 86400), y opcionales `humEnabled` (`1`/`0`) y `humMin` (0 a 100); responde la config guardada o 400 si no es válida |
 | `GET /float` | Flotante: `{"enabled":true,"cutHum":true,"cutExt":false,"water":"ok"}` |
 | `POST /float` | Parámetros de formulario `enabled`, `cutHum` y `cutExt` (`1`/`0`); responde la config guardada |
+| `GET /notify` | Avisos: `{"discordSet":true,"reminderHours":5,"lastError":""}` (nunca devuelve el webhook) |
+| `POST /notify` | Parámetro `discordUrl` (webhook de Discord; vacío = sin avisos); responde lo mismo que `GET /notify` |
+| `POST /notify/test` | Manda un mensaje de prueba al `discordUrl` del formulario (sin guardarlo) o, si viene vacío, al guardado |
