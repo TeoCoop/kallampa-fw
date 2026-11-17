@@ -26,7 +26,7 @@ Controlador de fructificación para cultivo de hongos basado en ESP32 DevKit (Pl
 | Relé calefacción | DC− (GND) | GND | |
 | Relé calefacción | IN | GPIO25 | Señal del generador de calor. |
 | Relé calefacción | COM + NO | Cable de fase del generador de calor | Cortar el cable de fase y conectar un extremo a COM y el otro a NO. **220V: hacerlo sin tensión y bien aislado.** Revisar que el consumo del calefactor no supere los 10A del relé. |
-| Flotante del tanque | Cable 1 / Cable 2 | GPIO13 / GND | Da lo mismo cuál va a cada lado. El flotante usado **cierra el circuito cuando el tanque está vacío** y lo abre con agua. Usa el pull-up interno, no lleva resistencia. |
+| Flotante del tanque | Cable 1 / Cable 2 | GPIO32 / GND | Da lo mismo cuál va a cada lado. El flotante usado **cierra el circuito cuando el tanque está vacío** y lo abre con agua. Usa el pull-up interno, no lleva resistencia. |
 | Botón BOOT | — | GPIO0 | Ya viene en la placa. Mantenerlo apretado al encender borra las credenciales WiFi. |
 
 Se conecta **un solo sensor**, DHT22 o SHT30, y se elige cuál en **Configuración → Equipo → Sensor** (por defecto DHT22). El cambio se aplica sin reiniciar: el sensor se apaga y vuelve a prender con los pines del tipo elegido, y mientras tanto los controles siguen con la última lectura.

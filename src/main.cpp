@@ -30,7 +30,7 @@ static const int SENSOR_POWER_PIN = 5;   // VCC del sensor (DHT22 o SHT30): se a
 static const int HUMIDIFIER_PIN = 26;  // CH1 del relé de estado sólido del humidificador
 static const int EXTRACTOR_PIN = 27;  // CH1 del relé de estado sólido del extractor
 static const int HEATER_PIN = 25;     // IN del módulo relé de la calefacción
-static const int FLOAT_PIN = 13;      // Flotante del tanque a GND
+static const int FLOAT_PIN = 32;      // Flotante del tanque a GND
 // Con qué nivel prende cada salida (true = HIGH prende, false = LOW prende)
 static const bool HUMIDIFIER_ACTIVE_HIGH = true;   // Relé de estado sólido (mismo modelo que el del extractor): prende con HIGH
 static const bool EXTRACTOR_ACTIVE_HIGH = true;    // Relé de estado sólido: aunque dice "low level trigger", prende con HIGH
