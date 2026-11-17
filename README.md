@@ -104,21 +104,33 @@ Un flotante en el tanque del humidificador avisa cuando el agua queda por debajo
 - Si el cable del flotante se corta, el equipo lo toma como "nivel OK".
 - Si se usa un flotante que funciona al revés (abre el circuito con el nivel bajo), cambiar `FLOAT_EMPTY_LEVEL` a `HIGH` en `src/main.cpp`.
 
-### Avisos por Discord
+Los avisos por Discord del nivel de agua se configuran en **⚙ Configuración → Notificaciones** (ver abajo).
 
-En **Avisos**, dentro de la misma tarjeta, se elige a qué canal de Discord llegan los mensajes:
+## Notificaciones (Discord)
 
+En **⚙ Configuración → Notificaciones** está todo lo que el equipo manda a Discord:
+
+**Canal.** Es el webhook del canal donde llega todo.
 1. En Discord: **Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook**.
-2. Pegar la URL en el panel y tocar **Probar aviso** (llega "🔔 … prueba de aviso"). Después, **Guardar**.
-3. Para cambiar de canal, pegar el webhook de otro canal y guardar. **Quitar** desactiva los avisos.
+2. Pegarlo y tocar **Probar aviso**: llega "🔔 … prueba de aviso". Después, **Guardar**.
+3. Para cambiar de canal, pegar otro webhook y guardar. **Quitar** borra el webhook y no se manda nada más. El webhook se guarda en el equipo y el panel nunca lo muestra.
 
-Mensajes (solo con el flotante activo):
-
+**Nivel de agua bajo.** Necesita el flotante activo. Viene activado.
 - "⚠️ <equipo>: el agua llegó a un nivel por debajo del recomendado", cuando baja el nivel. También al arrancar si ya estaba bajo, por ejemplo después de un corte de luz.
-- "⏰ <equipo>: recordatorio, el agua sigue por debajo del nivel recomendado (hace X h)", **cada 5 h** mientras siga bajo (`LOW_REMINDER_MS` en `src/main.cpp`).
+- "⏰ <equipo>: recordatorio, el agua sigue por debajo del nivel recomendado (hace X h)", mientras siga bajo. La frecuencia se elige: no repetir, o cada 1, 2, 3, 4, 5 (por defecto), 6, 8, 12 o 24 h.
 - "✅ <equipo>: nivel de agua restablecido", cuando vuelve a estar bien.
 
-Si no hay WiFi o Discord no responde, se reintenta cada minuto y el error se ve en el Registro y en la tarjeta. El control no se frena. El webhook se guarda en el equipo y el panel nunca lo muestra.
+**Resumen semanal y resumen diario.** Cada uno se activa por separado. El semanal se manda un día y a una hora fijos, y el diario todos los días a una hora fija. La hora es la de Argentina (UTC−3). Cada resumen trae:
+- 🌡️ temperatura y 💧 humedad: promedio, mínima y máxima;
+- ⏱️ horas prendido del humidificador, la calefacción y el extractor;
+- 🚰 nivel de agua: cuántas veces bajó y cuánto tiempo estuvo bajo;
+- 🖥️ equipo: arranques (y el motivo del último que no fue por software), reinicios y tiempo sin lecturas del sensor, tiempo sin WiFi, tiempo encendido y versión.
+
+Temperatura, humedad y horas prendido salen del **historial de InfluxDB** (de los últimos 7 días o de las últimas 24 h), así que hace falta tenerlo configurado. Si no está, el resumen sale igual, pero sin esos datos. Lo demás lo cuenta el propio equipo: lo guarda cada 30 min y lo conserva si se corta la luz. Cada resumen pone en cero sus contadores al mandarse.
+
+- Al activar un resumen o cambiarle la hora, el primero sale en el próximo horario. Si a esa hora el equipo estaba apagado o sin WiFi, lo manda apenas pueda, con hasta 12 h de atraso. Si los dos coinciden, primero sale el semanal.
+- **Enviar resumen ahora** manda uno de prueba y no pone en cero los contadores.
+- Si Discord no responde, se reintenta cada minuto, y el error se ve en el Registro y en la tarjeta. El control no se frena.
 
 ## Primer uso
 
@@ -261,6 +273,7 @@ La tarjeta **Registro**, al final del panel, muestra los últimos 100 mensajes d
 | `POST /extractor` | Parámetros de formulario `enabled` (`1`/`0`), `offSec` y `onSec` (1 a 86400), y opcionales `humEnabled` (`1`/`0`) y `humMin` (0 a 100); responde la config guardada o 400 si no es válida |
 | `GET /float` | Flotante: `{"enabled":true,"cutHum":true,"cutExt":false,"water":"ok"}` |
 | `POST /float` | Parámetros de formulario `enabled`, `cutHum` y `cutExt` (`1`/`0`); responde la config guardada |
-| `GET /notify` | Avisos: `{"discordSet":true,"reminderHours":5,"lastError":""}` (nunca devuelve el webhook) |
-| `POST /notify` | Parámetro `discordUrl` (webhook de Discord; vacío = sin avisos); responde lo mismo que `GET /notify` |
+| `GET /notify` | Notificaciones: `{"discordSet":true,"lastError":"","water":true,"reminderH":5,"history":true,"weekly":{"enabled":true,"day":1,"time":"09:00","last":1763380800,"next":1763985600},"daily":{"enabled":false,"time":"09:00","last":null,"next":null}}` (`day`: 0 = domingo … 6 = sábado; `last`/`next` en epoch; nunca devuelve el webhook) |
+| `POST /notify` | Parámetros opcionales (lo que no viene queda igual): `discordUrl` (webhook de Discord), `clearDiscord=1` (lo borra), `water` (`1`/`0`), `reminderH` (0–24, 0 = no repetir), `weekly`, `weeklyDay` (0–6), `weeklyTime` (`HH:MM`), `daily`, `dailyTime` (`HH:MM`); responde lo mismo que `GET /notify` |
 | `POST /notify/test` | Manda un mensaje de prueba al `discordUrl` del formulario (sin guardarlo) o, si viene vacío, al guardado |
+| `POST /notify/summary` | `kind=week` o `kind=day`: manda ese resumen ahora (de prueba, no pone en cero los contadores) |

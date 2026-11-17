@@ -624,6 +624,11 @@
 
   .history-grid .field.wide { grid-column: 1 / -1; }
 
+  .ntf-block { display: flex; flex-direction: column; gap: 12px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .ntf-block h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--heading); }
+  .ntf-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .ntf-row > .field { flex: 1 1 140px; }
+
   .form-actions button.secondary { height: 36px; padding: 0 14px; font-size: 14px; }
 
 
@@ -1061,25 +1066,7 @@
             </div>
           </div>
         </details>
-        <details class="adjust">
-          <summary>Avisos</summary>
-          <div class="adjust-body">
-            <p class="help">Elegí a qué canal de Discord llega el aviso cuando el nivel baja, y cuando se restablece. Mientras siga bajo, manda un recordatorio cada 5 h. En Discord: Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook.</p>
-            <form id="notify-form" class="history-grid" novalidate>
-              <div class="field wide">
-                <label for="notify-url">Webhook del canal de Discord</label>
-                <input id="notify-url" type="password" placeholder="https://discord.com/api/webhooks/…" autocomplete="new-password" spellcheck="false">
-              </div>
-            </form>
-            <div class="form-actions">
-              <button type="button" class="secondary" id="notify-clear">Quitar</button>
-              <button type="button" class="secondary" id="notify-test">Probar aviso</button>
-              <button type="submit" form="notify-form" id="notify-save">Guardar</button>
-            </div>
-            <p class="help" id="notify-status"></p>
-            <p class="message" id="notify-message" role="status"></p>
-          </div>
-        </details>
+        <p class="help">Los avisos por Discord se configuran en ⚙ Configuración → Notificaciones.</p>
         <p class="message" id="float-message" role="status"></p>
       </section>
     </div>
@@ -1190,6 +1177,121 @@
         </div>
         <p class="help" id="hist-status"></p>
         <p class="message" id="hist-message" role="status"></p>
+      </section>
+      <section class="card control">
+        <div class="card-header">
+          <span class="title">Notificaciones</span>
+          <span class="badge off" id="ntf-badge">SIN CANAL</span>
+        </div>
+        <form id="ntf-form" novalidate>
+          <div class="options">
+            <div class="ntf-block" style="border-top: 0; padding-top: 0;">
+              <h3>Canal</h3>
+              <p class="help">Webhook del canal de Discord donde llegan todas las notificaciones. En Discord: Editar canal → Integraciones → Webhooks → Nuevo webhook → Copiar URL del webhook.</p>
+              <div class="field">
+                <label for="ntf-url">Webhook del canal de Discord</label>
+                <input id="ntf-url" type="password" placeholder="https://discord.com/api/webhooks/…" autocomplete="new-password" spellcheck="false">
+              </div>
+              <div class="form-actions">
+                <button type="button" class="secondary" id="ntf-clear">Quitar</button>
+                <button type="button" class="secondary" id="ntf-test">Probar aviso</button>
+              </div>
+            </div>
+
+            <div class="ntf-block">
+              <h3>Nivel de agua bajo</h3>
+              <label class="option">
+                <span>Avisar cuando el nivel baja y cuando se restablece</span>
+                <span class="switch">
+                  <input type="checkbox" id="ntf-water" aria-label="Avisar cuando el nivel de agua baja">
+                  <span class="track"></span>
+                </span>
+              </label>
+              <div class="ntf-row">
+                <div class="field">
+                  <label for="ntf-reminder">Recordatorio mientras siga bajo</label>
+                  <select id="ntf-reminder">
+                    <option value="0">No repetir</option>
+                    <option value="1">Cada 1 h</option>
+                    <option value="2">Cada 2 h</option>
+                    <option value="3">Cada 3 h</option>
+                    <option value="4">Cada 4 h</option>
+                    <option value="5">Cada 5 h</option>
+                    <option value="6">Cada 6 h</option>
+                    <option value="8">Cada 8 h</option>
+                    <option value="12">Cada 12 h</option>
+                    <option value="24">Cada 24 h</option>
+                  </select>
+                </div>
+              </div>
+              <p class="help" id="ntf-water-note" hidden>El flotante está desactivado: activalo en Control de nivel de agua para recibir estos avisos.</p>
+            </div>
+
+            <div class="ntf-block">
+              <h3>Resumen semanal</h3>
+              <label class="option">
+                <span>Mandar un resumen de la semana</span>
+                <span class="switch">
+                  <input type="checkbox" id="ntf-weekly" aria-label="Mandar resumen semanal">
+                  <span class="track"></span>
+                </span>
+              </label>
+              <div class="ntf-row">
+                <div class="field">
+                  <label for="ntf-weekly-day">Día</label>
+                  <select id="ntf-weekly-day">
+                    <option value="1">Lunes</option>
+                    <option value="2">Martes</option>
+                    <option value="3">Miércoles</option>
+                    <option value="4">Jueves</option>
+                    <option value="5">Viernes</option>
+                    <option value="6">Sábado</option>
+                    <option value="0">Domingo</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ntf-weekly-time">Hora</label>
+                  <input id="ntf-weekly-time" type="time" step="60" required>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="secondary" id="ntf-weekly-now">Enviar resumen semanal ahora</button>
+              </div>
+              <p class="help" id="ntf-weekly-status"></p>
+            </div>
+
+            <div class="ntf-block">
+              <h3>Resumen diario</h3>
+              <label class="option">
+                <span>Mandar un resumen del día</span>
+                <span class="switch">
+                  <input type="checkbox" id="ntf-daily" aria-label="Mandar resumen diario">
+                  <span class="track"></span>
+                </span>
+              </label>
+              <div class="ntf-row">
+                <div class="field">
+                  <label for="ntf-daily-time">Hora</label>
+                  <input id="ntf-daily-time" type="time" step="60" required>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="secondary" id="ntf-daily-now">Enviar resumen diario ahora</button>
+              </div>
+              <p class="help" id="ntf-daily-status"></p>
+            </div>
+
+            <div class="ntf-block">
+              <p class="help">Los resúmenes traen temperatura, humedad y horas prendido (del historial de InfluxDB), el nivel de agua y el estado del equipo. Horario de Argentina.</p>
+              <p class="help" id="ntf-history-note" hidden>El historial (InfluxDB) no está configurado: los resúmenes van a salir sin temperatura, humedad ni horas prendido.</p>
+              <p class="help" id="ntf-error" style="color: var(--err)" hidden></p>
+              <div class="form-actions">
+                <button type="submit" id="ntf-save">Guardar</button>
+              </div>
+            </div>
+          </div>
+        </form>
+        <p class="message" id="ntf-message" role="status"></p>
       </section>
       <section class="card control">
         <div class="card-header">
@@ -1440,6 +1542,7 @@
       if (!res.ok) throw new Error(data.error || "Error al guardar.");
       Object.assign(tank, data);
       showMessage("Guardado.", "ok", "float-message");
+      renderNotify(false);
       update();
     } catch (err) {
       renderFloatForm();
@@ -1449,89 +1552,161 @@
 
   for (const id of Object.values(floatInputs)) $(id).addEventListener("change", saveFloat);
 
-  // ---- Avisos por Discord ----
+  // ---- Notificaciones (Discord): canal, aviso de nivel bajo y resúmenes ----
   let notify = null;
+  const DAY_NAMES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+  const webhookOk = (url) => /^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(url);
 
-  function renderNotify() {
-    if (!notify) return;
-    const status = $("notify-status");
-    const failing = notify.discordSet && notify.lastError;
-    status.style.color = failing ? "var(--err)" : "";
-    status.textContent = !notify.discordSet ? "Sin avisos."
-      : failing ? "Último intento: " + notify.lastError
-      : "Avisos activos en Discord · recordatorio cada " + notify.reminderHours + " h mientras el nivel siga bajo.";
-    $("notify-url").placeholder = notify.discordSet ? "guardado — pegá otro para cambiar de canal" : "https://discord.com/api/webhooks/…";
-    $("notify-clear").hidden = !notify.discordSet;
+  function formatWhen(epoch) {
+    // Hora de Argentina (UTC−3), igual que el equipo
+    const d = new Date((epoch - 3 * 3600) * 1000);
+    const p2 = (n) => String(n).padStart(2, "0");
+    return DAY_NAMES[d.getUTCDay()] + " " + p2(d.getUTCDate()) + "/" + p2(d.getUTCMonth() + 1) + " " + p2(d.getUTCHours()) + ":" + p2(d.getUTCMinutes());
   }
 
-  async function loadNotify() {
+  function summaryStatus(sum) {
+    if (!sum.enabled) return "Desactivado.";
+    const parts = [];
+    if (sum.next) parts.push("Próximo: " + formatWhen(sum.next));
+    else parts.push("Próximo: cuando el equipo tenga la hora sincronizada");
+    if (sum.last) parts.push("último: " + formatWhen(sum.last));
+    return parts.join(" · ") + ".";
+  }
+
+  function renderNotify(fillForm) {
+    if (!notify) return;
+    $("ntf-badge").textContent = notify.discordSet ? "DISCORD" : "SIN CANAL";
+    $("ntf-badge").className = "badge" + (notify.discordSet ? "" : " off");
+    $("ntf-url").placeholder = notify.discordSet ? "guardado — pegá otro para cambiar de canal" : "https://discord.com/api/webhooks/…";
+    $("ntf-clear").hidden = !notify.discordSet;
+    if (fillForm) {
+      $("ntf-water").checked = notify.water;
+      $("ntf-reminder").value = String(notify.reminderH);
+      $("ntf-weekly").checked = notify.weekly.enabled;
+      $("ntf-weekly-day").value = String(notify.weekly.day);
+      $("ntf-weekly-time").value = notify.weekly.time;
+      $("ntf-daily").checked = notify.daily.enabled;
+      $("ntf-daily-time").value = notify.daily.time;
+    }
+    $("ntf-weekly-status").textContent = summaryStatus(notify.weekly);
+    $("ntf-daily-status").textContent = summaryStatus(notify.daily);
+    $("ntf-water-note").hidden = tank.enabled;
+    $("ntf-history-note").hidden = notify.history;
+    $("ntf-error").hidden = !(notify.discordSet && notify.lastError);
+    $("ntf-error").textContent = notify.lastError ? "Último error: " + notify.lastError : "";
+  }
+
+  async function loadNotify(fillForm = true) {
     try {
       const res = await fetch("/notify", { cache: "no-store" });
       if (!res.ok) throw new Error(res.status);
       notify = await res.json();
-      renderNotify();
+      renderNotify(fillForm);
     } catch {
-      // Se reintenta en la próxima carga
+      showMessage("No se pudo cargar la configuración de notificaciones.", "error", "ntf-message");
     }
   }
 
-  const webhookOk = (url) => /^https:\/\/(ptb\.|canary\.)?discord(app)?\.com\/api\/webhooks\//.test(url);
+  function notifyForm() {
+    return {
+      water: $("ntf-water").checked ? 1 : 0,
+      reminderH: $("ntf-reminder").value,
+      weekly: $("ntf-weekly").checked ? 1 : 0,
+      weeklyDay: $("ntf-weekly-day").value,
+      weeklyTime: $("ntf-weekly-time").value,
+      daily: $("ntf-daily").checked ? 1 : 0,
+      dailyTime: $("ntf-daily-time").value,
+    };
+  }
 
-  async function saveNotify(url) {
-    const ok = !url || webhookOk(url);
-    $("notify-url").setAttribute("aria-invalid", !ok);
-    if (!ok) {
-      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "notify-message");
-      return;
+  // Guarda toda la tarjeta. extra: { discordUrl } o { clearDiscord: 1 }
+  async function saveNotify(extra = {}) {
+    const url = $("ntf-url").value.trim();
+    const urlOk = !url || webhookOk(url);
+    $("ntf-url").setAttribute("aria-invalid", !urlOk);
+    if (!urlOk) {
+      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "ntf-message");
+      return false;
     }
-    $("notify-save").disabled = true;
+    for (const id of ["ntf-weekly-time", "ntf-daily-time"]) {
+      const ok = /^\d{2}:\d{2}$/.test($(id).value);
+      $(id).setAttribute("aria-invalid", !ok);
+      if (!ok) {
+        showMessage("Elegí la hora del resumen.", "error", "ntf-message");
+        return false;
+      }
+    }
+    const body = { ...notifyForm(), ...(url ? { discordUrl: url } : {}), ...extra };
+    const needsChannel = body.water || body.weekly || body.daily;
+    $("ntf-save").disabled = true;
     try {
-      const res = await fetch("/notify", { method: "POST", body: new URLSearchParams({ discordUrl: url }) });
+      const res = await fetch("/notify", { method: "POST", body: new URLSearchParams(body) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Error al guardar.");
       notify = data;
-      $("notify-url").value = "";
-      renderNotify();
-      showMessage(url ? "Guardado." : "Avisos desactivados.", "ok", "notify-message");
+      $("ntf-url").value = "";
+      renderNotify(false);
+      showMessage(!notify.discordSet && needsChannel ? "Guardado. Falta el webhook del canal para que lleguen." : "Guardado.", "ok", "ntf-message");
+      return true;
     } catch (err) {
-      showMessage(errorText(err), "error", "notify-message");
+      showMessage(errorText(err), "error", "ntf-message");
+      return false;
     } finally {
-      $("notify-save").disabled = false;
+      $("ntf-save").disabled = false;
     }
   }
 
-  $("notify-form").addEventListener("submit", (e) => {
+  $("ntf-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const url = $("notify-url").value.trim();
-    if (!url) {
-      showMessage("Pegá el webhook del canal de Discord.", "error", "notify-message");
-      return;
-    }
-    saveNotify(url);
+    saveNotify();
   });
 
-  $("notify-clear").addEventListener("click", () => saveNotify(""));
+  // Los interruptores guardan al instante; si falla, vuelven a su posición anterior
+  for (const [id, key] of [["ntf-water", "water"], ["ntf-weekly", "weekly"], ["ntf-daily", "daily"]]) {
+    $(id).addEventListener("change", async () => {
+      if (!(await saveNotify()) && notify) {
+        $(id).checked = key === "water" ? notify.water : notify[key].enabled;
+      }
+    });
+  }
 
-  // Prueba con lo que está en el campo (sin guardarlo) o con el webhook guardado
-  $("notify-test").addEventListener("click", async () => {
-    const url = $("notify-url").value.trim();
-    if (url && !webhookOk(url)) {
-      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "notify-message");
-      return;
-    }
-    $("notify-test").disabled = true;
-    showMessage("Enviando…", "ok", "notify-message");
+  $("ntf-clear").addEventListener("click", () => {
+    $("ntf-url").value = "";
+    saveNotify({ clearDiscord: 1 });
+  });
+
+  async function notifyAction(button, path, body, okText) {
+    button.disabled = true;
+    showMessage("Enviando…", "ok", "ntf-message");
     try {
-      const res = await fetch("/notify/test", { method: "POST", body: new URLSearchParams({ discordUrl: url }) });
+      const res = await fetch(path, { method: "POST", body: new URLSearchParams(body) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Error al enviar.");
-      showMessage("Listo: revisá el canal de Discord." + (url ? " Acordate de Guardar." : ""), "ok", "notify-message");
+      notify = data;
+      renderNotify(false);
+      showMessage(okText, "ok", "ntf-message");
     } catch (err) {
-      showMessage(errorText(err), "error", "notify-message");
+      showMessage(errorText(err), "error", "ntf-message");
     } finally {
-      $("notify-test").disabled = false;
+      button.disabled = false;
     }
+  }
+
+  // Prueba con lo que está en el campo (sin guardarlo) o con el webhook guardado
+  $("ntf-test").addEventListener("click", () => {
+    const url = $("ntf-url").value.trim();
+    if (url && !webhookOk(url)) {
+      showMessage("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/…).", "error", "ntf-message");
+      return;
+    }
+    notifyAction($("ntf-test"), "/notify/test", { discordUrl: url },
+      "Listo: revisá el canal de Discord." + (url ? " Acordate de Guardar." : ""));
   });
+
+  $("ntf-weekly-now").addEventListener("click", () =>
+    notifyAction($("ntf-weekly-now"), "/notify/summary", { kind: "week" }, "Resumen semanal enviado: revisá el canal."));
+  $("ntf-daily-now").addEventListener("click", () =>
+    notifyAction($("ntf-daily-now"), "/notify/summary", { kind: "day" }, "Resumen diario enviado: revisá el canal."));
 
   // Controles por rango (humedad y calefacción): interruptor + mínimo/máximo con histéresis en el ESP32
   function rangeControl({ prefix, url, minParam, maxParam, lo, hi, invalidText, extra = {}, checks = {}, onSaved }) {
@@ -2010,6 +2185,7 @@
       $("hist-token").value = "";
       renderHistoryStatus();
       showMessage("Guardado.", "ok", "hist-message");
+      loadNotify(false);
       return true;
     } catch (err) {
       showMessage(errorText(err), "error", "hist-message");
@@ -2598,6 +2774,7 @@
   });
 
   Promise.all([loadDevice(), humidity.load(), heating.load(), loadExtractor(), loadFloat(), loadNotify()]).then(() => {
+    renderNotify(false);
     update().then(loadDevices);
     loadChart();
   });

@@ -39,8 +39,10 @@ static const int FLOAT_EMPTY_LEVEL = LOW;     // Este flotante cierra el circuit
 static const unsigned long EXTRACTOR_MAX_SEC = 86400;  // 24 h
 static const unsigned long SENSOR_INTERVAL_MS = 2500;  // El DHT22 necesita al menos 2 s entre lecturas (el SHT30 usa lo mismo)
 static const unsigned long FLOAT_DEBOUNCE_MS = 3000;  // El flotante tiene que quedarse quieto 3 s (el agua se mueve)
-static const unsigned long LOW_REMINDER_MS = 5UL * 3600 * 1000;  // Recordatorio por Discord mientras el nivel siga bajo
-static const unsigned long NOTIFY_RETRY_MS = 60000;              // Si falla el aviso, se reintenta al minuto
+static const unsigned long NOTIFY_RETRY_MS = 60000;              // Si falla un aviso o un resumen, se reintenta al minuto
+static const long LOCAL_UTC_OFFSET_SEC = -3L * 3600;             // Hora de Argentina (UTC−3, sin horario de verano)
+static const long SUMMARY_LATE_MAX_SEC = 12L * 3600;             // Si estuvo apagado a la hora del resumen, lo manda hasta 12 h tarde
+static const unsigned long STATS_SAVE_MS = 30UL * 60 * 1000;     // Cada cuánto se guardan los contadores del resumen
 static const unsigned long SENSOR_GRACE_MS = 2UL * 60 * 1000;  // Si falla, se sigue con la última lectura hasta 2 min
 static const uint8_t SENSOR_FAILS_BEFORE_RESET = 3;  // Lecturas fallidas seguidas antes de reiniciar el sensor
 static const unsigned long SENSOR_POWER_OFF_MS = 1000;  // Tiempo sin alimentación al reiniciarlo
@@ -209,6 +211,45 @@ unsigned long waterLowSince = 0;      // Desde cuándo está el nivel bajo
 unsigned long lastLowNoticeAt = 0;    // Último aviso de nivel bajo enviado (para el recordatorio)
 bool lowNoticeSent = false;
 String notifyLastError;
+bool notifyWater = true;     // Avisar cuando el nivel baja
+uint8_t reminderHours = 5;   // Recordatorio mientras siga bajo (0 = no repite)
+
+// Resúmenes diario y semanal
+bool weeklyEnabled = false;
+uint8_t weeklyDay = 1;        // 0 = domingo … 6 = sábado
+uint16_t weeklyMinute = 540;  // Minuto del día (hora de Argentina)
+bool dailyEnabled = false;
+uint16_t dailyMinute = 540;
+uint32_t weeklyLast = 0;      // Epoch del último resumen enviado
+uint32_t dailyLast = 0;
+bool weeklyPending = false;
+bool dailyPending = false;
+bool summaryRetrying = false;
+unsigned long summaryRetryAt = 0;
+unsigned long lastSummaryCheckAt = 0;
+
+// Contadores que sabe solo el equipo, uno por resumen (cada uno se pone en cero al mandar el suyo)
+static const uint8_t STATS_VERSION = 1;
+struct PeriodStats {
+  uint8_t ver;
+  uint8_t lastReset;      // Motivo del último arranque que no fue por software (0 = ninguno)
+  uint16_t boots;
+  uint16_t lowEvents;     // Veces que bajó el nivel de agua
+  uint16_t sensorResets;
+  uint32_t since;         // Epoch desde el que se cuenta (0 = la hora todavía no estaba sincronizada)
+  uint32_t lowSec;        // Segundos con el nivel bajo
+  uint32_t sensorDownSec; // Segundos sin lecturas del sensor
+  uint32_t wifiDownSec;   // Segundos sin WiFi
+};
+PeriodStats weekStats;
+PeriodStats dayStats;
+unsigned long statsTickAt = 0;
+unsigned long statsSavedAt = 0;
+
+void statsSensorReset() {
+  weekStats.sensorResets++;
+  dayStats.sensorResets++;
+}
 
 // Historial en InfluxDB
 bool histEnabled = false;
@@ -259,8 +300,8 @@ void logMsg(const char *fmt, ...) {
   strncpy(entry.text, text, sizeof(entry.text));
 }
 
-const char *resetReasonText() {
-  switch (esp_reset_reason()) {
+const char *resetReasonText(esp_reset_reason_t reason = esp_reset_reason()) {
+  switch (reason) {
     case ESP_RST_POWERON: return "encendido o corte de luz";
     case ESP_RST_SW: return "reinicio por software";
     case ESP_RST_PANIC: return "cuelgue (error del programa)";
@@ -806,6 +847,7 @@ void readSensor() {
         (!sensorWasReset || millis() - sensorLastResetAt >= SENSOR_RESET_MIN_INTERVAL_MS)) {
       logMsg("%s: %u lecturas fallidas seguidas, se reinicia el sensor", sensorName(), sensorFailsInRow);
       sensorFailsInRow = 0;
+      statsSensorReset();
       sensorWasReset = true;
       sensorLastResetAt = millis();
       sensorPowerOff();
@@ -1286,13 +1328,21 @@ void handlePostExtractor() {
 
 // ---- Flotante del tanque de agua ----
 
-// El nivel cambió (o se activó/desactivó el flotante): prepara el aviso que corresponde
-void waterLevelChanged() {
+void saveStats();
+
+// El nivel cambió (o se activó/desactivó el flotante): prepara el aviso que corresponde.
+// countEvent = false al arrancar, para que un reinicio con el nivel bajo no cuente como otra bajada.
+void waterLevelChanged(bool countEvent = true) {
   bool low = floatEnabled && waterEmpty;
   if (low) {
     waterLowSince = millis();
     lowNoticeSent = false;
-    notifyPending = NOTIFY_LOW;
+    notifyPending = notifyWater ? NOTIFY_LOW : NOTIFY_NONE;
+    if (countEvent) {
+      weekStats.lowEvents++;
+      dayStats.lowEvents++;
+      saveStats();
+    }
   } else if (notifyPending == NOTIFY_LOW) {
     notifyPending = NOTIFY_NONE;  // Nunca se llegó a avisar que bajó: no hay nada que contar
   } else if (lowNoticeSent) {
@@ -1361,6 +1411,12 @@ void handlePostFloat() {
 
 // ---- Avisos por Discord ----
 
+bool historyConfigured();
+bool beginInflux(HTTPClient &http, WiFiClient &plain, WiFiClientSecure &secure, const String &path);
+String influxError(HTTPClient &http, int code);
+String fluxString(const String &value);
+String urlEncode(const String &value);
+
 bool isDiscordWebhook(const String &url) {
   return url.startsWith("https://discord.com/api/webhooks/") ||
          url.startsWith("https://discordapp.com/api/webhooks/") ||
@@ -1389,7 +1445,7 @@ bool sendDiscord(const String &url, const String &text) {
   if (code == 200 || code == 204) {
     http.end();
     notifyLastError = "";
-    logMsg("Discord: aviso enviado");
+    logMsg("Discord: mensaje enviado");
     return true;
   }
   notifyLastError = code > 0 ? "Discord respondió " + String(code) : HTTPClient::errorToString(code);
@@ -1420,12 +1476,12 @@ String notifyText(NotifyKind kind) {
 }
 
 void updateNotify() {
-  if (!discordUrl.length()) {
+  if (!discordUrl.length() || !notifyWater) {
     notifyPending = NOTIFY_NONE;
     return;
   }
-  if (notifyPending == NOTIFY_NONE && floatEnabled && waterEmpty && lowNoticeSent &&
-      millis() - lastLowNoticeAt >= LOW_REMINDER_MS) {
+  if (notifyPending == NOTIFY_NONE && floatEnabled && waterEmpty && lowNoticeSent && reminderHours &&
+      millis() - lastLowNoticeAt >= reminderHours * 3600000UL) {
     notifyPending = NOTIFY_REMINDER;
   }
   if (notifyPending == NOTIFY_NONE) return;
@@ -1445,35 +1501,434 @@ void updateNotify() {
   }
 }
 
+// ---- Contadores para los resúmenes ----
+
+void resetStats(PeriodStats &st) {
+  memset(&st, 0, sizeof(st));
+  st.ver = STATS_VERSION;
+  time_t now = time(nullptr);
+  if (now >= TIME_VALID_AFTER) st.since = (uint32_t)now;
+}
+
+void loadStats(PeriodStats &st, const char *key) {
+  if (prefs.isKey(key) && prefs.getBytesLength(key) == sizeof(st)) {
+    prefs.getBytes(key, &st, sizeof(st));
+    if (st.ver == STATS_VERSION) return;
+  }
+  resetStats(st);
+}
+
+void saveStats() {
+  prefs.putBytes("wkStats", &weekStats, sizeof(weekStats));
+  prefs.putBytes("dayStats", &dayStats, sizeof(dayStats));
+  statsSavedAt = millis();
+}
+
+// Suma los segundos con nivel bajo, sin sensor y sin WiFi (una vez por segundo)
+void updateStats() {
+  unsigned long elapsed = millis() - statsTickAt;
+  if (elapsed < 1000) return;
+  uint32_t sec = elapsed / 1000;
+  statsTickAt += sec * 1000;
+  bool low = floatEnabled && waterEmpty;
+  bool sensorDown = sensorFailingSince != 0;
+  bool wifiDown = WiFi.status() != WL_CONNECTED;
+  time_t now = time(nullptr);
+  for (PeriodStats *st : {&weekStats, &dayStats}) {
+    if (low) st->lowSec += sec;
+    if (sensorDown) st->sensorDownSec += sec;
+    if (wifiDown) st->wifiDownSec += sec;
+    if (!st->since && now >= TIME_VALID_AFTER) st->since = (uint32_t)now;
+  }
+  if (millis() - statsSavedAt >= STATS_SAVE_MS) saveStats();
+}
+
+// ---- Resúmenes ----
+
+// Número con una decimal y coma (como en el panel)
+String dec1(float value) {
+  String out = String(value, 1);
+  out.replace(".", ",");
+  return out;
+}
+
+String durationText(uint32_t sec) {
+  if (sec < 3600) return String((sec + 59) / 60) + " min";
+  if (sec < 86400UL * 2) return dec1(sec / 3600.0f) + " h";
+  return dec1(sec / 86400.0f) + " d";
+}
+
+// "dd/mm" o "dd/mm hh:mm" en hora de Argentina
+String localDate(uint32_t epoch, bool withTime) {
+  time_t local = (time_t)epoch + LOCAL_UTC_OFFSET_SEC;
+  struct tm t;
+  gmtime_r(&local, &t);
+  char buf[16];
+  if (withTime) snprintf(buf, sizeof(buf), "%02d/%02d %02d:%02d", t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min);
+  else snprintf(buf, sizeof(buf), "%02d/%02d", t.tm_mday, t.tm_mon + 1);
+  return buf;
+}
+
+// Último momento programado (epoch UTC) que ya pasó, o 0 si la hora no está sincronizada
+uint32_t lastScheduled(bool weekly) {
+  time_t now = time(nullptr);
+  if (now < TIME_VALID_AFTER) return 0;
+  time_t local = now + LOCAL_UTC_OFFSET_SEC;
+  time_t dayStart = local - local % 86400;
+  time_t sched;
+  if (weekly) {
+    struct tm t;
+    gmtime_r(&local, &t);
+    int daysBack = (t.tm_wday - weeklyDay + 7) % 7;
+    sched = dayStart - daysBack * 86400L + weeklyMinute * 60L;
+    if (sched > local) sched -= 7 * 86400L;
+  } else {
+    sched = dayStart + dailyMinute * 60L;
+    if (sched > local) sched -= 86400L;
+  }
+  return (uint32_t)(sched - LOCAL_UTC_OFFSET_SEC);
+}
+
+uint32_t nextScheduled(bool weekly) {
+  uint32_t last = lastScheduled(weekly);
+  return last ? last + (weekly ? 7 * 86400UL : 86400UL) : 0;
+}
+
+struct PeriodInflux {
+  bool ok = false;
+  String error;
+  bool hasTemp = false, hasHum = false;
+  float tMean = 0, tMin = 0, tMax = 0, hMean = 0, hMin = 0, hMax = 0;
+  float humSec = -1, heatSec = -1, extSec = -1;
+};
+
+// Promedio, mínima y máxima de temperatura y humedad, y segundos prendido de cada aparato, en el período
+void fetchPeriodInflux(bool weekly, PeriodInflux &out) {
+  if (!historyConfigured()) {
+    out.error = "sin historial";
+    return;
+  }
+  String range = weekly ? "7d" : "24h";
+  String query =
+      "base = from(bucket: " + fluxString(influxBucket) + ")\n"
+      "  |> range(start: -" + range + ")\n"
+      "  |> filter(fn: (r) => r.id == " + fluxString(deviceId) + ")\n"
+      "a = base\n"
+      "  |> filter(fn: (r) => r._measurement == \"ambiente\" and (r._field == \"temperatura\" or r._field == \"humedad\"))\n"
+      "  |> group(columns: [\"_field\"])\n"
+      "s = base\n"
+      "  |> filter(fn: (r) => r._measurement == \"actuadores\")\n"
+      "  |> toFloat()\n"
+      "  |> group(columns: [\"_field\"])\n"
+      "  |> sum()\n"
+      "  |> set(key: \"stat\", value: \"sum\")\n"
+      "union(tables: [\n"
+      "  a |> mean() |> set(key: \"stat\", value: \"mean\"),\n"
+      "  a |> min() |> set(key: \"stat\", value: \"min\"),\n"
+      "  a |> max() |> set(key: \"stat\", value: \"max\"),\n"
+      "  s])\n"
+      "  |> keep(columns: [\"_field\", \"stat\", \"_value\"])\n"
+      "  |> group()\n";
+  String body = "{\"query\":" + jsonString(query) + ",\"dialect\":{\"annotations\":[],\"header\":true}}";
+
+  WiFiClient plain;
+  WiFiClientSecure secure;
+  HTTPClient http;
+  if (!beginInflux(http, plain, secure, "/api/v2/query?org=" + urlEncode(influxOrg))) {
+    out.error = "URL de InfluxDB inválida";
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/csv");
+  int code = http.POST(body);
+  if (code != 200) {
+    out.error = influxError(http, code);
+    http.end();
+    return;
+  }
+  String csv = http.getString();
+  http.end();
+
+  // CSV: la primera línea es el encabezado; las columnas pueden venir en cualquier orden
+  int fieldCol = -1, statCol = -1, valueCol = -1;
+  int pos = 0;
+  bool header = true;
+  while (pos < (int)csv.length()) {
+    int end = csv.indexOf('\n', pos);
+    if (end < 0) end = csv.length();
+    String line = csv.substring(pos, end);
+    pos = end + 1;
+    line.trim();
+    if (!line.length()) continue;
+    String cols[8];
+    int n = 0, start = 0;
+    while (n < 8) {
+      int comma = line.indexOf(',', start);
+      cols[n++] = comma < 0 ? line.substring(start) : line.substring(start, comma);
+      if (comma < 0) break;
+      start = comma + 1;
+    }
+    if (header) {
+      for (int i = 0; i < n; i++) {
+        if (cols[i] == "_field") fieldCol = i;
+        else if (cols[i] == "stat") statCol = i;
+        else if (cols[i] == "_value") valueCol = i;
+      }
+      header = false;
+      if (fieldCol < 0 || statCol < 0 || valueCol < 0) {
+        out.error = "respuesta inesperada de InfluxDB";
+        return;
+      }
+      continue;
+    }
+    if (fieldCol >= n || statCol >= n || valueCol >= n) continue;
+    const String &field = cols[fieldCol];
+    const String &stat = cols[statCol];
+    float value = cols[valueCol].toFloat();
+    if (field == "temperatura" || field == "humedad") {
+      bool temp = field == "temperatura";
+      float &mean = temp ? out.tMean : out.hMean;
+      float &mn = temp ? out.tMin : out.hMin;
+      float &mx = temp ? out.tMax : out.hMax;
+      if (stat == "mean") mean = value;
+      else if (stat == "min") mn = value;
+      else if (stat == "max") mx = value;
+      (temp ? out.hasTemp : out.hasHum) = true;
+    } else if (stat == "sum") {
+      if (field == "humidificador_seg") out.humSec = value;
+      else if (field == "calefaccion_seg") out.heatSec = value;
+      else if (field == "extractor_seg") out.extSec = value;
+    }
+  }
+  out.ok = true;
+}
+
+String plural(uint32_t n, const char *one, const char *many) {
+  return String(n) + " " + (n == 1 ? one : many);
+}
+
+String buildSummary(bool weekly) {
+  const PeriodStats &st = weekly ? weekStats : dayStats;
+  time_t now = time(nullptr);
+  String text = "📊 **" + deviceName + " · resumen " + (weekly ? "semanal" : "diario") + "**";
+  if (now >= TIME_VALID_AFTER) {
+    uint32_t from = st.since ? st.since : (uint32_t)now - (weekly ? 7 * 86400UL : 86400UL);
+    text += " (" + localDate(from, !weekly) + " → " + localDate((uint32_t)now, !weekly) + ")";
+  }
+  text += "\n";
+
+  PeriodInflux inf;
+  fetchPeriodInflux(weekly, inf);
+  if (inf.ok) {
+    if (inf.hasTemp) text += "🌡️ Temperatura: prom " + dec1(inf.tMean) + " °C · mín " + dec1(inf.tMin) + " · máx " + dec1(inf.tMax) + "\n";
+    if (inf.hasHum) text += "💧 Humedad: prom " + dec1(inf.hMean) + " % · mín " + dec1(inf.hMin) + " · máx " + dec1(inf.hMax) + "\n";
+    if (!inf.hasTemp && !inf.hasHum) text += "🌡️ Sin lecturas de temperatura y humedad en el historial\n";
+    String on;
+    if (inf.humSec >= 0) on += "humidificador " + durationText((uint32_t)inf.humSec);
+    if (inf.heatSec >= 0) on += String(on.length() ? " · " : "") + "calefacción " + durationText((uint32_t)inf.heatSec);
+    if (inf.extSec >= 0) on += String(on.length() ? " · " : "") + "extractor " + durationText((uint32_t)inf.extSec);
+    if (on.length()) text += "⏱️ Prendido: " + on + "\n";
+  } else if (inf.error == "sin historial") {
+    text += "🌡️ Temperatura, humedad y horas prendido: activá el historial (InfluxDB) para verlos\n";
+  } else {
+    text += "🌡️ No se pudieron leer los datos de InfluxDB: " + inf.error + "\n";
+  }
+
+  text += "🚰 Nivel de agua: ";
+  if (!floatEnabled) {
+    text += "flotante desactivado";
+  } else if (!st.lowEvents && !st.lowSec) {
+    text += "siempre OK";
+  } else {
+    text += "bajó " + plural(st.lowEvents, "vez", "veces") + " · " + durationText(st.lowSec) + " por debajo del recomendado";
+    if (waterEmpty) text += " (sigue bajo)";
+  }
+  text += "\n";
+
+  text += "🖥️ Equipo: " + plural(st.boots, "arranque", "arranques");
+  if (st.lastReset) text += String(" (último: ") + resetReasonText((esp_reset_reason_t)st.lastReset) + ")";
+  text += " · sensor: " + plural(st.sensorResets, "reinicio", "reinicios") + ", " + durationText(st.sensorDownSec) + " sin lecturas";
+  text += " · sin WiFi " + durationText(st.wifiDownSec);
+  text += " · encendido hace " + durationText(millis() / 1000);
+  text += " · versión " + String(FW_VERSION);
+  return text;
+}
+
+// Arma y manda un resumen. reset = true en los programados (pone en cero sus contadores).
+bool sendSummary(bool weekly, bool reset) {
+  if (!discordUrl.length()) {
+    notifyLastError = "falta el webhook de Discord";
+    return false;
+  }
+  if (!sendDiscord(discordUrl, buildSummary(weekly))) return false;
+  logMsg("Resumen %s enviado", weekly ? "semanal" : "diario");
+  if (reset) {
+    uint32_t now = (uint32_t)time(nullptr);
+    if (weekly) {
+      weeklyLast = now;
+      prefs.putULong("sumLast", weeklyLast);
+      resetStats(weekStats);
+    } else {
+      dailyLast = now;
+      prefs.putULong("dayLast", dailyLast);
+      resetStats(dayStats);
+    }
+    saveStats();
+  }
+  return true;
+}
+
+// ¿Toca mandar este resumen? (ya pasó la hora, no hace más de 12 h y todavía no se mandó)
+bool summaryDue(bool weekly) {
+  if (!(weekly ? weeklyEnabled : dailyEnabled) || !discordUrl.length()) return false;
+  uint32_t sched = lastScheduled(weekly);
+  if (!sched) return false;
+  uint32_t now = (uint32_t)time(nullptr);
+  return now - sched <= (uint32_t)SUMMARY_LATE_MAX_SEC && (weekly ? weeklyLast : dailyLast) < sched;
+}
+
+void updateSummaries() {
+  if (millis() - lastSummaryCheckAt >= 30000) {
+    lastSummaryCheckAt = millis();
+    if (!weeklyPending && summaryDue(true)) weeklyPending = true;
+    if (!dailyPending && summaryDue(false)) dailyPending = true;
+  }
+  if (!weeklyEnabled) weeklyPending = false;
+  if (!dailyEnabled) dailyPending = false;
+  if (!weeklyPending && !dailyPending) return;
+  if (summaryRetrying && (long)(millis() - summaryRetryAt) < 0) return;
+
+  bool weekly = weeklyPending;  // Si coinciden, primero el semanal
+  if (sendSummary(weekly, true)) {
+    (weekly ? weeklyPending : dailyPending) = false;
+    summaryRetrying = false;
+  } else {
+    summaryRetrying = true;
+    summaryRetryAt = millis() + NOTIFY_RETRY_MS;
+  }
+}
+
+// ---- Configuración de notificaciones ----
+
+String hhmm(uint16_t minute) {
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%02u:%02u", minute / 60, minute % 60);
+  return buf;
+}
+
+// "HH:MM" → minuto del día, o -1 si no es válido
+int parseHhmm(const String &value) {
+  int colon = value.indexOf(':');
+  if (colon < 1) return -1;
+  long h = value.substring(0, colon).toInt();
+  long m = value.substring(colon + 1).toInt();
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+  return h * 60 + m;
+}
+
+String epochOrNull(uint32_t value) {
+  return value ? String(value) : String("null");
+}
+
 String notifyJson() {
   return "{\"discordSet\":" + String(discordUrl.length() ? "true" : "false") +
-         ",\"reminderHours\":" + String(LOW_REMINDER_MS / 3600000UL) +
-         ",\"lastError\":" + jsonString(notifyLastError) + "}";
+         ",\"lastError\":" + jsonString(notifyLastError) +
+         ",\"water\":" + String(notifyWater ? "true" : "false") +
+         ",\"reminderH\":" + String(reminderHours) +
+         ",\"history\":" + String(historyConfigured() ? "true" : "false") +
+         ",\"weekly\":{\"enabled\":" + String(weeklyEnabled ? "true" : "false") +
+         ",\"day\":" + String(weeklyDay) +
+         ",\"time\":" + jsonString(hhmm(weeklyMinute)) +
+         ",\"last\":" + epochOrNull(weeklyLast) +
+         ",\"next\":" + epochOrNull(weeklyEnabled ? nextScheduled(true) : 0) + "}" +
+         ",\"daily\":{\"enabled\":" + String(dailyEnabled ? "true" : "false") +
+         ",\"time\":" + jsonString(hhmm(dailyMinute)) +
+         ",\"last\":" + epochOrNull(dailyLast) +
+         ",\"next\":" + epochOrNull(dailyEnabled ? nextScheduled(false) : 0) + "}}";
 }
 
 void handleGetNotify() {
   server.send(200, "application/json", notifyJson());
 }
 
+void sendNotifyError(const char *message) {
+  server.send(400, "application/json", "{\"error\":" + jsonString(message) + "}");
+}
+
+// Todos los campos son opcionales: lo que no viene queda como estaba
 void handlePostNotify() {
-  if (!server.hasArg("discordUrl")) {
-    server.send(400, "application/json", "{\"error\":\"Falta discordUrl\"}");
-    return;
-  }
   String url = server.arg("discordUrl");
   url.trim();
   if (url.length() && !isDiscordWebhook(url)) {
-    server.send(400, "application/json", "{\"error\":\"Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)\"}");
+    sendNotifyError("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)");
     return;
   }
-  bool had = discordUrl.length();
-  discordUrl = url;
+  long remH = server.hasArg("reminderH") ? server.arg("reminderH").toInt() : reminderHours;
+  if (remH < 0 || remH > 24) {
+    sendNotifyError("El recordatorio tiene que ser de 0 a 24 horas");
+    return;
+  }
+  long wDay = server.hasArg("weeklyDay") ? server.arg("weeklyDay").toInt() : weeklyDay;
+  if (wDay < 0 || wDay > 6) {
+    sendNotifyError("Día del resumen semanal inválido");
+    return;
+  }
+  int wMin = server.hasArg("weeklyTime") ? parseHhmm(server.arg("weeklyTime")) : weeklyMinute;
+  int dMin = server.hasArg("dailyTime") ? parseHhmm(server.arg("dailyTime")) : dailyMinute;
+  if (wMin < 0 || dMin < 0) {
+    sendNotifyError("La hora tiene que ser HH:MM");
+    return;
+  }
+  bool water = server.hasArg("water") ? server.arg("water") == "1" : notifyWater;
+  bool weekly = server.hasArg("weekly") ? server.arg("weekly") == "1" : weeklyEnabled;
+  bool daily = server.hasArg("daily") ? server.arg("daily") == "1" : dailyEnabled;
+
+  bool hadUrl = discordUrl.length();
+  if (url.length()) discordUrl = url;
+  else if (server.arg("clearDiscord") == "1") discordUrl = "";
   prefs.putString("discordUrl", discordUrl);
+
+  bool waterTurnedOn = water && !notifyWater;
+  notifyWater = water;
+  reminderHours = remH;
+  prefs.putBool("ntfWater", notifyWater);
+  prefs.putUChar("ntfRemH", reminderHours);
+
+  // Al activar un resumen o cambiarle la hora, el primero sale en el próximo horario (no uno atrasado)
+  // y sus contadores arrancan de cero
+  uint32_t now = time(nullptr) >= TIME_VALID_AFTER ? (uint32_t)time(nullptr) : 0;
+  if (weekly && (!weeklyEnabled || wDay != weeklyDay || wMin != weeklyMinute)) {
+    weeklyLast = now;
+    prefs.putULong("sumLast", weeklyLast);
+    if (!weeklyEnabled) resetStats(weekStats);
+  }
+  if (daily && (!dailyEnabled || dMin != dailyMinute)) {
+    dailyLast = now;
+    prefs.putULong("dayLast", dailyLast);
+    if (!dailyEnabled) resetStats(dayStats);
+  }
+  weeklyEnabled = weekly;
+  weeklyDay = wDay;
+  weeklyMinute = wMin;
+  dailyEnabled = daily;
+  dailyMinute = dMin;
+  prefs.putBool("sumEn", weeklyEnabled);
+  prefs.putUChar("sumDay", weeklyDay);
+  prefs.putUShort("sumMin", weeklyMinute);
+  prefs.putBool("dayEn", dailyEnabled);
+  prefs.putUShort("dayMin", dailyMinute);
+  saveStats();
+
   notifyLastError = "";
   notifyRetrying = false;
-  // Si recién se configura y el nivel ya está bajo, avisa ahora
-  if (!had && discordUrl.length() && floatEnabled && waterEmpty && !lowNoticeSent) notifyPending = NOTIFY_LOW;
-  logMsg(discordUrl.length() ? "Avisos: Discord configurado" : "Avisos: desactivados");
+  summaryRetrying = false;
+  // Si recién se configura el canal o el aviso y el nivel ya está bajo, avisa ahora
+  if ((waterTurnedOn || (!hadUrl && discordUrl.length())) && notifyWater && floatEnabled && waterEmpty && !lowNoticeSent) {
+    notifyPending = NOTIFY_LOW;
+  }
+  logMsg("Notificaciones: canal=%s nivel=%d cada %u h · semanal=%d %s · diario=%d %s",
+         discordUrl.length() ? "sí" : "no", notifyWater, reminderHours,
+         weeklyEnabled, hhmm(weeklyMinute).c_str(), dailyEnabled, hhmm(dailyMinute).c_str());
   server.send(200, "application/json", notifyJson());
 }
 
@@ -1483,14 +1938,28 @@ void handleNotifyTest() {
   url.trim();
   if (!url.length()) url = discordUrl;
   if (!url.length()) {
-    server.send(400, "application/json", "{\"error\":\"Pegá el webhook del canal de Discord\"}");
+    sendNotifyError("Pegá el webhook del canal de Discord");
     return;
   }
   if (!isDiscordWebhook(url)) {
-    server.send(400, "application/json", "{\"error\":\"Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)\"}");
+    sendNotifyError("Tiene que ser un webhook de Discord (https://discord.com/api/webhooks/...)");
     return;
   }
   if (sendDiscord(url, "🔔 " + deviceName + ": prueba de aviso")) {
+    server.send(200, "application/json", notifyJson());
+  } else {
+    server.send(502, "application/json", "{\"error\":" + jsonString(notifyLastError) + "}");
+  }
+}
+
+// Manda el resumen ahora, de prueba (no pone en cero los contadores)
+void handleNotifySummary() {
+  bool weekly = server.arg("kind") != "day";
+  if (!discordUrl.length()) {
+    sendNotifyError("Guardá primero el webhook de Discord");
+    return;
+  }
+  if (sendSummary(weekly, false)) {
     server.send(200, "application/json", notifyJson());
   } else {
     server.send(502, "application/json", "{\"error\":" + jsonString(notifyLastError) + "}");
@@ -1914,9 +2383,32 @@ void setup() {
   floatCutHum = prefs.getBool("floatHum", floatCutHum);
   floatCutExt = prefs.getBool("floatExt", floatCutExt);
   discordUrl = prefs.getString("discordUrl", "");
+  notifyWater = prefs.getBool("ntfWater", notifyWater);
+  reminderHours = prefs.getUChar("ntfRemH", reminderHours);
+  if (reminderHours > 24) reminderHours = 5;
+  weeklyEnabled = prefs.getBool("sumEn", weeklyEnabled);
+  weeklyDay = prefs.getUChar("sumDay", weeklyDay) % 7;
+  weeklyMinute = prefs.getUShort("sumMin", weeklyMinute);
+  if (weeklyMinute >= 1440) weeklyMinute = 540;
+  dailyEnabled = prefs.getBool("dayEn", dailyEnabled);
+  dailyMinute = prefs.getUShort("dayMin", dailyMinute);
+  if (dailyMinute >= 1440) dailyMinute = 540;
+  weeklyLast = prefs.getULong("sumLast", 0);
+  dailyLast = prefs.getULong("dayLast", 0);
+  loadStats(weekStats, "wkStats");
+  loadStats(dayStats, "dayStats");
+  {
+    esp_reset_reason_t reason = esp_reset_reason();
+    for (PeriodStats *st : {&weekStats, &dayStats}) {
+      st->boots++;
+      if (reason != ESP_RST_SW) st->lastReset = (uint8_t)reason;
+    }
+    saveStats();
+    statsTickAt = millis();
+  }
   if (floatEnabled && waterEmpty) {
     logMsg("Nivel de agua por debajo del recomendado");
-    waterLevelChanged();  // Avisa al arrancar: un corte de luz puede haber tapado el cambio
+    waterLevelChanged(false);  // Avisa al arrancar: un corte de luz puede haber tapado el cambio
   }
   histEnabled = prefs.getBool("histEn", histEnabled);
   influxUrl = prefs.getString("influxUrl", "");
@@ -1980,6 +2472,7 @@ void setup() {
   server.on("/notify", HTTP_GET, handleGetNotify);
   server.on("/notify", HTTP_POST, handlePostNotify);
   server.on("/notify/test", HTTP_POST, handleNotifyTest);
+  server.on("/notify/summary", HTTP_POST, handleNotifySummary);
   server.begin();
 
   restartExtractorCycle();
@@ -1997,6 +2490,8 @@ void loop() {
 
   updateFloat();
   updateNotify();
+  updateStats();
+  updateSummaries();
   updateExtractor();
   updateDiscovery();
   updateHistory();
