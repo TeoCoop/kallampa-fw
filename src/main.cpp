@@ -2138,6 +2138,27 @@ String influxError(HTTPClient &http, int code) {
   return code > 0 ? "error " + String(code) + ": " + detail : detail;
 }
 
+// Estado general del equipo. Se arma al enviar (no va a la cola): el punto mismo es el latido,
+// si no llega en 2 intervalos el equipo está desconectado
+String statusLine(time_t now) {
+  auto b = [](bool v) { return v ? "true" : "false"; };
+  return "estado,device=" + deviceName + ",id=" + deviceId + ",sensor=" + sensorKey() +
+            " online=1i,intervalo_min=" + String(historyIntervalMin) + "i" +
+            ",uptime_s=" + String(millis() / 1000) + "i" +
+            ",fw=\"" + FW_VERSION + "\",reset=\"" + resetReasonText() + "\"" +
+            ",rssi=" + String(WiFi.RSSI()) + "i" +
+            ",heap_libre=" + String(ESP.getFreeHeap()) + "i,heap_min=" + String(ESP.getMinFreeHeap()) + "i" +
+            ",pendientes=" + String(historyQueue.size()) + "i" +
+            ",sensor_ok=" + b(lastReadOk) +
+            (floatEnabled ? String(",agua_vacia=") + b(waterEmpty) : String()) +
+            ",hum_on=" + b(humidifierOn) + ",calef_on=" + b(heaterOn) + ",ext_on=" + b(extractorOn) +
+            ",hum_min=" + String(humMin) + "i,hum_max=" + String(humMax) + "i" +
+            ",temp_min=" + String(tempMin, 1) + ",temp_max=" + String(tempMax, 1) +
+            ",calef_pot=" + String(heatPower, 1) + ",hum_pot=" + String(humPower, 1) +
+            ",calef_aprendiendo=" + b(heatEnabled && !modelValid) +
+            ",hum_aprendiendo=" + b(humSmart && !humModelReady) + " " + String((uint32_t)now);
+}
+
 // Envía todas las muestras pendientes en un solo POST. Devuelve true si quedó la cola vacía.
 bool sendHistory() {
   if (historyQueue.empty()) return true;
@@ -2148,6 +2169,8 @@ bool sendHistory() {
 
   String body;
   for (const String &sample : historyQueue) body += sample + "\n";
+  time_t now = time(nullptr);
+  if (now >= TIME_VALID_AFTER) body += statusLine(now) + "\n";
 
   WiFiClient plain;
   WiFiClientSecure secure;

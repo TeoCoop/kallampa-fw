@@ -206,6 +206,29 @@ actuadores,device=carpa-1,id=0c2cc8 humidificador_seg=120i,calefaccion_seg=0i,ex
 - El envío es por `https` cifrado pero sin verificar el certificado del servidor.
 - El token nunca se devuelve al panel: para cambiarlo se escribe uno nuevo; si el campo queda vacío se mantiene el guardado.
 
+### Estado del equipo (monitoreo)
+
+En cada envío se agrega un punto `estado` con cómo está el equipo en ese momento. No se guarda en la cola: si no hay conexión no se manda, así que **que llegue es el latido**. Si el último `estado` tiene más de `2 × intervalo_min` minutos, el equipo está desconectado.
+
+| Campo | Qué es |
+|---|---|
+| `online` | Siempre `1` (para consultar el latido) |
+| `intervalo_min` | Cada cuántos minutos envía (para calcular cuándo está desconectado) |
+| `uptime_s` | Segundos desde que arrancó; si baja, se reinició |
+| `reset` | Motivo del último arranque (corte de luz, watchdog, brownout…) |
+| `fw` | Versión del firmware |
+| `rssi` | Señal WiFi en dBm (debajo de −80 es mala) |
+| `heap_libre` / `heap_min` | RAM libre ahora y la mínima desde el arranque (si baja sin parar, hay una fuga) |
+| `pendientes` | Muestras atrasadas en la cola (mayor a 0 = hubo cortes de red) |
+| `sensor_ok` | Hay lectura válida del sensor |
+| `agua_vacia` | Tanque vacío (solo con el flotante activado) |
+| `hum_on` / `calef_on` / `ext_on` | Cada relé prendido ahora |
+| `hum_min` / `hum_max` / `temp_min` / `temp_max` | Rangos configurados (para dibujar la banda en los gráficos) |
+| `hum_pot` / `calef_pot` | % de potencia que está usando cada control |
+| `hum_aprendiendo` / `calef_aprendiendo` | El control todavía está aprendiendo cómo responde la carpa |
+
+Tags: `device`, `id` y `sensor` (`dht22` o `sht30`). Para leerlo desde otra app, crear en InfluxDB un token **solo de lectura** del bucket; no usar el del equipo.
+
 Ejemplos de consulta (Flux), en **Data Explorer → Script Editor**:
 
 ```flux
@@ -220,6 +243,12 @@ from(bucket: "cultivo")
   |> filter(fn: (r) => r._measurement == "actuadores" and r.device == "carpa-1")
   |> aggregateWindow(every: 1d, fn: sum)
   |> map(fn: (r) => ({ r with _value: float(v: r._value) / 3600.0 }))
+
+// Último estado de cada equipo (para ver si está conectado: comparar _time con ahora)
+from(bucket: "cultivo")
+  |> range(start: -2h)
+  |> filter(fn: (r) => r._measurement == "estado")
+  |> last()
 ```
 
 ## Gráficos
